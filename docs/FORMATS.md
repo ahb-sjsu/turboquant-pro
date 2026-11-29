@@ -1,6 +1,6 @@
 # Formats at a glance
 
-The five on-disk / in-contract formats TurboQuant Pro ships, side by side. Each is
+The six on-disk / in-contract formats TurboQuant Pro ships, side by side. Each is
 **versioned** and **self-describing** — a reader reconstructs the data with no
 out-of-band metadata — because a format that drifts is not an industry-standard
 tool. Full specs are linked per section.
@@ -12,6 +12,7 @@ tool. Full specs are linked per section.
 | **Plugin** container | — (in-memory) | plugin-defined | one quantizer's compressed output | conformance kit | [PLUGINS.md](PLUGINS.md) |
 | **TQPW** packed weights | `TQPW` | `uint16` (1) | a planned model's weight codes + grid | **CRC32 per section** | [PACKED_WEIGHTS_SPEC.md](PACKED_WEIGHTS_SPEC.md) |
 | **Certificate** JSON | `schema` field | `schema_version` int | a distribution-free rank floor | JSON Schema + golden | [CERTIFICATE_SPEC.md](CERTIFICATE_SPEC.md) |
+| **Fuzz evidence** directory | `case.json` | `schema_version` int | one geometry-aware retrieval finding | SHA-256 per payload | [FUZZ.md](FUZZ.md) |
 
 ---
 
@@ -183,6 +184,17 @@ plan's `stored_bits`. A weight decodes as the float32 `r * step + lo`, one round
 an exact value, so every reader gets the same bits. There is a golden file and a
 dependency-free reader (`contrib/tqpw_reader.py`). Full spec:
 [PACKED_WEIGHTS_SPEC.md](PACKED_WEIGHTS_SPEC.md).
+
+## 6. Geometry profiles and fuzz evidence
+
+`tqp geometry profile` emits `turboquant-pro/geometry-profile` JSON.
+Version 2 records the consumer metric used for reverse-kNN occurrence counts, hub strata, and k-to-2k hub stability.
+The corpus hash canonicalizes rows to contiguous float32, matching the retrieval target.
+
+`tqp fuzz retrieval` emits a versioned `run.json` and one checksummed directory per retained case.
+Each case contains versioned `case.json`, the float32 query, exact and compressed evidence, environment metadata, a replay command, an optional embedded corpus, and `checksums.txt` covering every payload.
+Readers reject unsafe or duplicate manifest paths, missing or unlisted files, symbolic links, checksum mismatches, unknown case schemas, and corpus-hash mismatches before evaluation.
+The complete field and replay contract is documented in [FUZZ.md](FUZZ.md).
 
 ---
 

@@ -21,7 +21,7 @@ using only `--mutators shell` asks it directly.
 ## Commands
 
 ```bash
-tqp geometry profile --embeddings corpus.npy --k 10 [--sample N] \
+tqp geometry profile --embeddings corpus.npy --metric cosine --k 10 [--sample N] \
     [--shrinkage ledoit-wolf|A] [--eig-floor 1e-6] --out geometry.json
 
 tqp fuzz retrieval --embeddings corpus.npy --queries queries.npy \
@@ -61,6 +61,10 @@ For a corpus `X` (n rows, d columns) the profile reports:
 * `hub_stability_k_2k`: the Jaccard overlap of the hub sets at k and 2k.
 * The spectrum: effective rank (`exp` of the normalized-spectrum entropy),
   participation ratio, and the top eigenvalue shares.
+
+`N_k`, its hub strata, and hub stability are computed in the declared consumer metric.
+The standalone profile defaults to `l2`; `tqp fuzz retrieval` uses its own `--metric` for both geometry coverage and retrieval.
+Geometry profile schema version 2 records that metric explicitly.
 
 Centrality in `tqp anatomy` is Euclidean distance to the mean. Here it is
 Mahalanobis, which measures each direction against its own spread.

@@ -33,7 +33,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import resource
 import signal
 import socketserver
 import sys
@@ -44,8 +43,7 @@ from . import scope_view, spectrum_view, tui, viewmodel
 
 
 def _cpu_seconds() -> float:
-    r = resource.getrusage(resource.RUSAGE_SELF)
-    return r.ru_utime + r.ru_stime
+    return time.process_time()
 
 
 class Engine:
@@ -251,6 +249,8 @@ class Engine:
 
 def serve(engine: Engine, path: str) -> socketserver.BaseServer:
     """Serve ``engine`` on the Unix socket ``path`` (one JSON object per line)."""
+    if not hasattr(socketserver, "UnixStreamServer"):
+        raise RuntimeError("the terminal console requires Unix domain sockets")
 
     class H(socketserver.StreamRequestHandler):
         def handle(self):

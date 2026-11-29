@@ -74,9 +74,24 @@ def test_reverse_knn_counts_exact_and_sampled():
     assert np.corrcoef(c, cs)[0, 1] > 0.5
 
 
+def test_reverse_knn_counts_follow_the_consumer_metric():
+    x = np.array(
+        [[1.0, 0.0], [10.0, 0.0], [0.0, 1.0], [0.0, 10.0], [1.0, 1.0]],
+        dtype=np.float32,
+    )
+
+    l2, _ = reverse_knn_counts(x, 1, metric="l2")
+    cosine, _ = reverse_knn_counts(x, 1, metric="cosine")
+
+    np.testing.assert_array_equal(l2, [2, 0, 1, 0, 2])
+    np.testing.assert_array_equal(cosine, [2, 1, 1, 1, 0])
+
+
 def test_geometry_profile_report():
-    prof, w, counts = geometry_profile(_corpus(500, 16), k=10)
+    prof, w, counts = geometry_profile(_corpus(500, 16), k=10, metric="cosine")
     assert prof["schema"] == "turboquant-pro/geometry-profile"
+    assert prof["schema_version"] == 2
+    assert prof["metric"] == "cosine"
     assert prof["n_base"] == 500 and len(counts) == 500
     for key in ("central_hubs", "peripheral_hubs", "central_anti_hubs"):
         assert isinstance(prof[key], list)
@@ -167,6 +182,10 @@ def test_campaign_writes_valid_bundles_and_replays_them(tmp_path):
         doc = json.loads((c / "case.json").read_text())
         assert doc["codec"]["bits"] == 2 and doc["campaign_seed"] == 11
         assert doc["classification"] in CLASSES
+        assert np.load(c / "query.npy", allow_pickle=False).dtype == np.float32
+    geometry = json.loads((tmp_path / "run" / "geometry.json").read_text())
+    assert geometry["schema_version"] == 2
+    assert geometry["metric"] == "cosine"
     for c in cases[:5]:
         r = replay_bundle(c)
         assert r["reproduced"], r["differences"]
@@ -253,6 +272,15 @@ def test_missing_checksums_fails_closed(tmp_path):
         replay_bundle(case)
 
 
+def test_invalid_query_payload_fails_closed_after_checksum_validation(tmp_path):
+    case = _one_case(tmp_path)
+    np.save(case / "query.npy", np.array(["not", "numeric"]))
+    _refresh_checksum(case, "query.npy")
+
+    with pytest.raises(BundleError, match="query.npy"):
+        replay_bundle(case)
+
+
 def test_unknown_schema_fails_closed_even_with_a_valid_checksum(tmp_path):
     case = _one_case(tmp_path)
     doc = json.loads((case / "case.json").read_text())
@@ -261,6 +289,29 @@ def test_unknown_schema_fails_closed_even_with_a_valid_checksum(tmp_path):
     _refresh_checksum(case, "case.json")
     with pytest.raises(BundleError, match="schema"):
         replay_bundle(case)
+
+
+def test_checksum_manifest_rejects_unsafe_duplicate_and_unexpected_paths(tmp_path):
+    import hashlib
+
+    for mutation in ("unsafe", "duplicate", "unexpected"):
+        case = _one_case(tmp_path / mutation)
+        checksums = case / "checksums.txt"
+        if mutation == "unsafe":
+            outside = tmp_path / mutation / "outside.txt"
+            outside.write_text("outside", encoding="utf-8")
+            digest = hashlib.sha256(outside.read_bytes()).hexdigest()
+            with checksums.open("a", encoding="utf-8") as stream:
+                stream.write(f"{digest}  ../../../outside.txt\n")
+        elif mutation == "duplicate":
+            first = checksums.read_text(encoding="utf-8").splitlines()[0]
+            with checksums.open("a", encoding="utf-8") as stream:
+                stream.write(first + "\n")
+        else:
+            (case / "unlisted.txt").write_text("surprise", encoding="utf-8")
+
+        with pytest.raises(BundleError, match="unsafe|duplicate|unexpected"):
+            replay_bundle(case)
 
 
 def test_a_different_corpus_fails_closed(tmp_path):
@@ -280,17 +331,17 @@ def test_a_different_corpus_fails_closed(tmp_path):
 
 
 def test_minimized_synthetic_regression_case(tmp_path):
-    """A minimized case: one far-out query on a 120-row corpus at 2 bits.
+    """A minimized case: one far-out query on a 3-row, 2-D corpus at 2 bits.
 
     The query sits beyond every corpus row in the whitened space (the
     peripheral region the fuzzer exists to reach); the case must replay to the
     recorded recall and classification.
     """
-    corpus = _corpus(120, 8, seed=21)
+    corpus = _corpus(3, 2, seed=24)
     w = fit_whitener(corpus)
     q = w.unwhiten(6.0 * w.whiten(corpus[:1]))[0].astype(np.float32)
     run = run_campaign(
-        corpus, q[None, :], tmp_path / "min", k=5, budget=0, seed=1, bits=2
+        corpus, q[None, :], tmp_path / "min", k=2, budget=0, seed=1, bits=2
     )
     assert run["retained"] == 1
     case = tmp_path / "min" / "cases" / "case-000000"
@@ -299,7 +350,8 @@ def test_minimized_synthetic_regression_case(tmp_path):
     assert doc["coverage_signature"][0] == 5  # beyond the corpus
     r = replay_bundle(case)
     assert r["reproduced"], r["differences"]
-    assert r["replayed"]["classification"] == doc["classification"]
+    assert r["replayed"]["classification"] == "consumer_regression"
+    assert r["replayed"]["recall_at_k"] == 0.5
 
 
 # ------------------------------------------------------------------ CLI
@@ -314,6 +366,8 @@ def test_cli_geometry_profile_json(tmp_path, capsys):
                 "profile",
                 "--embeddings",
                 str(tmp_path / "c.npy"),
+                "--metric",
+                "cosine",
                 "--format",
                 "json",
             ]
@@ -322,6 +376,8 @@ def test_cli_geometry_profile_json(tmp_path, capsys):
     )
     doc = json.loads(capsys.readouterr().out)
     assert doc["schema"] == "turboquant-pro/geometry-profile"
+    assert doc["schema_version"] == 2
+    assert doc["metric"] == "cosine"
     from turboquant_pro.schemas import validate
 
     assert validate(doc)["kind"] == "turboquant-pro/geometry-profile"

@@ -5117,6 +5117,7 @@ def _cmd_geometry_profile(args: argparse.Namespace) -> int:
             hub_quantile=args.hub_quantile,
             anti_quantile=args.anti_quantile,
             seed=args.seed,
+            metric=args.metric,
         )
     except (OSError, ValueError) as e:
         print(f"geometry profile: {e}", file=sys.stderr)
@@ -5147,6 +5148,12 @@ def _add_geometry_parser(sub: argparse._SubParsersAction) -> None:
     )
     gp.add_argument("--embeddings", required=True, help=".npy corpus, shape (n, d)")
     gp.add_argument("--k", type=int, default=10, help="neighbourhood size (10)")
+    gp.add_argument(
+        "--metric",
+        default="l2",
+        choices=["cosine", "l2", "inner_product"],
+        help="consumer metric used for reverse-kNN hubness (l2)",
+    )
     gp.add_argument(
         "--sample",
         type=int,

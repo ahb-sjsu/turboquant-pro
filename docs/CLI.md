@@ -588,13 +588,13 @@ tqp hubdiff --exact exact_ids.npy --approx hnsw_ids.npy --n-base 1000000 \
     --min-anti-recall 0.9
 ```
 
-### `tqp geometry profile --embeddings x.npy [--k 10] [--sample N] [--shrinkage ledoit-wolf|A] [--eig-floor 1e-6] [--out geometry.json]`
+### `tqp geometry profile --embeddings x.npy [--metric l2|cosine|inner_product] [--k 10] [--sample N] [--shrinkage ledoit-wolf|A] [--eig-floor 1e-6] [--out geometry.json]`
 The corpus's **geometry profile** (issue #162; long form in [`FUZZ.md`](FUZZ.md)).
 * **Centrality:** Mahalanobis radius under a regularized covariance. Shrinkage
   toward the scaled identity is Ledoit-Wolf by default, and an eigenvalue floor
   sits under it. Both are recorded, so a singular covariance (n <= d) still
   gives finite radii, and the report says how.
-* **Hubness:** reverse-kNN counts N_k, exact or sampled.
+* **Hubness:** reverse-kNN counts N_k in the declared consumer metric, exact or sampled.
 * **Regions:** the central hubs, peripheral hubs and central anti-hubs.
 * **Also reported:** corr(N_k, centrality), hub stability from k to 2k, and the
   spectrum.
@@ -621,7 +621,7 @@ Re-evaluates one bundle against its recorded corpus and codec.
   altered file, an unknown schema, or a corpus whose hash differs.
 
 ```bash
-tqp geometry profile --embeddings corpus.npy --k 10 --out geometry.json
+tqp geometry profile --embeddings corpus.npy --metric cosine --k 10 --out geometry.json
 tqp fuzz retrieval --embeddings corpus.npy --queries queries.npy \
     --out fuzz-run --budget 2000 --mutators shell --bits 3
 tqp fuzz replay fuzz-run/cases/case-000017

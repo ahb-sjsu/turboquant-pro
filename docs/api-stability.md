@@ -48,6 +48,8 @@ be removed without notice, may require optional dependencies or specific hardwar
   evolve as more real-model calibration lands.
 
 ## Experimental
+- **Geometry-aware retrieval fuzzing** (`geometry`, `fuzz`, `tqp geometry profile`, `tqp fuzz retrieval`, and `tqp fuzz replay`) - consumer-metric geometry coverage, exact-versus-compressed oracles, and checksummed replay evidence.
+  Its Python surface, coverage cells, and versioned JSON and directory formats may evolve while the corpus, codec, and minimization matrix expands.
 - **Agent tool surface** (`agent_tools` + `examples/agentic/`) — JSON-in/JSON-out
   wrappers (`best_compression_at_recall`, `certify_ranking`,
   `recommend_kv_key_quantizer`, `list_tools`) over the Beta certificate / (A2) /
