@@ -35,6 +35,15 @@ OOM-killed at the requests their B-runs had filled at about 30%:
   judged 16 minutes in, still reading its corpus, read 0.9 GiB and would have vetoed every
   later request of its class). ``class_usage`` skips observations older than the guard's last
   ``DELETED`` line for that job.
+
+Two more added 2026-12-01, after an Atlas diagnostic of one dbpedia-3large F-run under
+``/usr/bin/time -v`` (13.6 h at 2 threads; anon peak 10.0 GiB lasting about six minutes):
+
+* ``--wedge-hours``: the pool recycles a job still active past this bound. The old fixed 12 h
+  would have recycled every healthy F-run of the large arms just before it finished.
+* ``--only CLASS[,CLASS]``: send only the runs of these size classes. The pool runner keeps a
+  parked run in its queue when it reloads its state (it drops only finished runs), so without
+  this a phase for some classes would also resend, and size, every parked run of the others.
 """
 
 from __future__ import annotations
@@ -291,11 +300,12 @@ def run_descriptor(commit, job, cpu, mem_gib, role):
     return descriptor(job_name(job, role), script, cpu, mem_gib, role)
 
 
-def plan(commit, phase, mem_floor=None):
+def plan(commit, phase, mem_floor=None, only=None):
     """[(descriptor, why)] for a phase, or SystemExit naming every vetoed job.
 
     ``mem_floor`` maps a size class to the smallest memory request (GiB) its runs may get:
     the operator's record of an OOM kill at a smaller request (see the module docstring).
+    ``only``, when given, is the set of size classes whose runs this phase may send.
     """
     mem_floor = mem_floor or {}
     if phase == "code":
@@ -318,6 +328,8 @@ def plan(commit, phase, mem_floor=None):
             for j in jobs()
             if job_name(j, "calibrate") not in taken and job_name(j) not in finished
         ]
+    if only:
+        todo = [j for j in todo if size_class(j) in only]
     for j in todo:
         cls = size_class(j)
         usage = class_usage(cls)
@@ -389,19 +401,43 @@ def main():
         help="CLASS=GiB[,CLASS=GiB]: smallest memory request for a class whose pod was "
         "OOM-killed at a smaller one; the 20%% rule is still checked",
     )
+    ap.add_argument(
+        "--only",
+        default="",
+        help="CLASS[,CLASS]: send only the runs of these size classes (ARM/B or ARM/F)",
+    )
+    ap.add_argument(
+        "--wedge-hours",
+        type=float,
+        default=12.0,
+        help="recycle a job still active after this many hours; set it above the slowest "
+        "healthy run",
+    )
     a = ap.parse_args()
     if not re.fullmatch(r"[0-9a-f]{40}", a.commit):
         raise SystemExit("--commit must be a full 40-hex sha, so the run is pinned")
+    if a.wedge_hours <= 0:
+        raise SystemExit("--wedge-hours must be positive")
+
+    def known_class(cls):
+        arm, _, kind = cls.partition("/")
+        return arm in DIMS and kind in ("B", "F")
+
     floors = {}
     for item in filter(None, a.mem_floor.split(",")):
         cls, _, gib = item.partition("=")
-        arm, _, kind = cls.partition("/")
-        if arm not in DIMS or kind not in ("B", "F") or not gib.isdigit():
+        if not known_class(cls) or not gib.isdigit():
             raise SystemExit(
                 f"--mem-floor: expected ARM/B=GiB or ARM/F=GiB with a known arm, got {item!r}"
             )
         floors[cls] = int(gib)
-    planned = plan(a.commit, a.phase, floors)
+    only = set(filter(None, a.only.split(",")))
+    for cls in only:
+        if not known_class(cls):
+            raise SystemExit(
+                f"--only: expected ARM/B or ARM/F with a known arm, got {cls!r}"
+            )
+    planned = plan(a.commit, a.phase, floors, only)
     for d, why in planned:
         print(d.name, d.resources.cpu, d.resources.memory, "|", why, flush=True)
     print(f"{len(planned)} job(s), phase {a.phase}", flush=True)
@@ -425,7 +461,7 @@ def main():
         ns=NS,
         maxpar=1 if a.phase == "code" else a.maxpar,
         maxtries=3,
-        wedge_s=12 * 3600,
+        wedge_s=int(a.wedge_hours * 3600),
         pend_s=2700,
     )
     print("PHASE_OK" if runner.run() else "PHASE_PARKED", flush=True)
