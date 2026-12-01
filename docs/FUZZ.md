@@ -172,7 +172,7 @@ Each kept case is a directory, `cases/case-NNNNNN/`:
 
 | File | Contents |
 |---|---|
-| `case.json` | Schema `turboquant-pro/fuzz-case` v1. Records: the campaign and mutation seeds; the mutator chain with parameters; the parent case; the coverage signature and its inputs; the oracle record and class; the codec configuration (bits, PCA dimension, codec seed, training rows, metric, scorer); the corpus sha256 and shape; the whitening metadata and the geometry profile's hash; the tool version; and the replay tolerances |
+| `case.json` | Schema `turboquant-pro/fuzz-case` v2 (v2 computes the coverage hub strata in the campaign's `--metric` and records it as `coverage_inputs.hubness_metric`; v1 used L2. Replay reads neither field and accepts both versions; `run.json` is `turboquant-pro/fuzz-run` v2 for the same reason). Records: the campaign and mutation seeds; the mutator chain with parameters; the parent case; the coverage signature and its inputs; the oracle record and class; the codec configuration (bits, PCA dimension, codec seed, training rows, metric, scorer); the corpus sha256 and shape; the whitening metadata and the geometry profile's hash; the tool version; and the replay tolerances |
 | `query.npy` | The case's query |
 | `expected_exact.json` | The exact top-k ids and scores |
 | `observed_tqp.json` | The compressed top-k ids and scores |

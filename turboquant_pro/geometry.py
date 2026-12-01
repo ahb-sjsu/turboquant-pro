@@ -183,6 +183,19 @@ def fit_whitener(
     return Whitener(mean, ev, vec, a, eig_floor, n_floored, n)
 
 
+def _require_finite(base: np.ndarray) -> None:
+    """Reject NaN or infinite rows up front: they sort into the top-k boundary and
+    leave a row with fewer than k candidates, which would surface as an unrelated
+    broadcast error."""
+    bad = ~np.isfinite(base).all(axis=1)
+    if bad.any():
+        rows = np.flatnonzero(bad)
+        raise ValueError(
+            f"corpus has {len(rows)} row(s) with NaN or infinite values "
+            f"(first: row {int(rows[0])}); drop or repair them first"
+        )
+
+
 def _knn_excluding_rows(
     base: np.ndarray,
     rows: np.ndarray,
@@ -229,7 +242,10 @@ def reverse_knn_counts(
     base = np.ascontiguousarray(base, dtype=np.float32)
     n = len(base)
     if not 0 < k < n:
-        raise ValueError(f"k={k} must be smaller than the corpus ({n} rows)")
+        raise ValueError(
+            f"k={k} must be between 1 and {n - 1} for a corpus of {n} rows"
+        )
+    _require_finite(base)
     if sample is None or sample >= n:
         rows = np.arange(n, dtype=np.int64)
         idx = _knn_excluding_rows(base, rows, k, metric)
@@ -284,6 +300,7 @@ def geometry_profile(
     """
     base = np.asarray(base, dtype=np.float32)
     n, d = base.shape
+    _require_finite(base)
     w = fit_whitener(
         base, shrinkage=shrinkage, eig_floor=eig_floor, sample=sample, seed=seed
     )

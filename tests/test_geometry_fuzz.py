@@ -87,6 +87,24 @@ def test_reverse_knn_counts_follow_the_consumer_metric():
     np.testing.assert_array_equal(cosine, [2, 1, 1, 1, 0])
 
 
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_non_finite_rows_are_rejected_with_a_clear_error(bad):
+    x = _corpus(50, 4)
+    x[3, 1] = bad
+    with pytest.raises(ValueError, match="NaN or infinite.*row 3"):
+        reverse_knn_counts(x, 5)
+    with pytest.raises(ValueError, match="NaN or infinite.*row 3"):
+        reverse_knn_counts(x, 5, sample=20)
+    with pytest.raises(ValueError, match="NaN or infinite.*row 3"):
+        geometry_profile(x, k=5)
+
+
+@pytest.mark.parametrize("k", [0, -1, 50])
+def test_k_out_of_range_names_both_bounds(k):
+    with pytest.raises(ValueError, match="between 1 and 49 for a corpus of 50 rows"):
+        reverse_knn_counts(_corpus(50, 4), k)
+
+
 def test_geometry_profile_report():
     prof, w, counts = geometry_profile(_corpus(500, 16), k=10, metric="cosine")
     assert prof["schema"] == "turboquant-pro/geometry-profile"
@@ -289,6 +307,23 @@ def test_unknown_schema_fails_closed_even_with_a_valid_checksum(tmp_path):
     _refresh_checksum(case, "case.json")
     with pytest.raises(BundleError, match="schema"):
         replay_bundle(case)
+
+
+def test_v2_records_the_hubness_metric_and_v1_bundles_still_replay(tmp_path):
+    case = _one_case(tmp_path)
+    run = json.loads((tmp_path / "run" / "run.json").read_text())
+    assert run["schema_version"] == 2
+    doc = json.loads((case / "case.json").read_text())
+    assert doc["schema_version"] == 2
+    assert doc["coverage_inputs"]["hubness_metric"] == doc["codec"]["metric"]
+    # A v1 bundle (hub strata in L2, no hubness_metric) still replays: replay reads
+    # neither the coverage inputs nor the signature.
+    doc["schema_version"] = 1
+    del doc["coverage_inputs"]["hubness_metric"]
+    (case / "case.json").write_text(json.dumps(doc))
+    _refresh_checksum(case, "case.json")
+    r = replay_bundle(case)
+    assert r["reproduced"], r["differences"]
 
 
 def test_checksum_manifest_rejects_unsafe_duplicate_and_unexpected_paths(tmp_path):

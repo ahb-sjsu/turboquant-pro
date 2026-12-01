@@ -68,8 +68,15 @@ __all__ = [
 ]
 
 CASE_SCHEMA = "turboquant-pro/fuzz-case"
-CASE_SCHEMA_VERSION = 1
+#: Version 2 computes the coverage hub strata (``nn_n_k``, ``hubness_quantile``) in the
+#: campaign's metric and records it as ``coverage_inputs.hubness_metric``; version 1
+#: computed them in L2. Replay reads neither field, so it accepts both versions.
+CASE_SCHEMA_VERSION = 2
+READABLE_CASE_VERSIONS = (1, 2)
 RUN_SCHEMA = "turboquant-pro/fuzz-run"
+#: Version 2: ``cells_covered`` counts cells whose hub strata are in the campaign's
+#: metric.
+RUN_SCHEMA_VERSION = 2
 REPLAY_SCHEMA = "turboquant-pro/fuzz-replay"
 CLASSES = ("certified_violation", "consumer_regression", "stress_discovery")
 #: Replay tolerances, recorded in every case: ids and classes must match exactly.
@@ -300,12 +307,14 @@ class Coverage:
         corpus: np.ndarray,
         counts: np.ndarray,
         ref_margins: np.ndarray,
+        hubness_metric: str = "l2",
     ):
         self.w = whitener
         self.radii = np.sort(whitener.radius(corpus))
         self.counts = counts
         self.counts_sorted = np.sort(counts)
         self.margins = np.sort(ref_margins)
+        self.hubness_metric = hubness_metric
 
     def inputs(self, q: np.ndarray, oracle: dict) -> dict:
         r = float(self.w.radius(q)[0])
@@ -317,6 +326,7 @@ class Coverage:
             ),
             "nn_row": int(nn),
             "nn_n_k": float(self.counts[nn]),
+            "hubness_metric": self.hubness_metric,
             "hubness_quantile": float(
                 np.searchsorted(self.counts_sorted, self.counts[nn], side="right")
                 / len(self.counts)
@@ -485,7 +495,7 @@ def _read_bundle(case_dir: Path) -> dict:
         )
     if (
         case.get("schema") != CASE_SCHEMA
-        or case.get("schema_version") != CASE_SCHEMA_VERSION
+        or case.get("schema_version") not in READABLE_CASE_VERSIONS
     ):
         raise BundleError(
             f"{case_dir}: unknown schema {case.get('schema')!r} "
@@ -568,7 +578,11 @@ def run_campaign(
 
     seed_oracles = [evaluate(target, q, k, recall_floor=recall_floor) for q in queries]
     cov = Coverage(
-        w, corpus, counts, np.array([o["exact_margin"] for o in seed_oracles])
+        w,
+        corpus,
+        counts,
+        np.array([o["exact_margin"] for o in seed_oracles]),
+        hubness_metric=metric,
     )
     rng = np.random.default_rng(seed)
 
@@ -662,7 +676,7 @@ def run_campaign(
 
     run = {
         "schema": RUN_SCHEMA,
-        "schema_version": 1,
+        "schema_version": RUN_SCHEMA_VERSION,
         "tool_version": __version__,
         "seed": int(seed),
         "budget": int(budget),

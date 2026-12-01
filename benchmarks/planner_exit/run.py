@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import resource
 import time
 
 import numpy as np
@@ -110,7 +111,8 @@ def draws(ds: Dataset, arm: str):
 
 
 def cpu_seconds() -> float:
-    return time.process_time()
+    r = resource.getrusage(resource.RUSAGE_SELF)
+    return r.ru_utime + r.ru_stime
 
 
 def fresh_estimate(ds, codec: str, config: dict, fresh_pos, queries) -> dict:
