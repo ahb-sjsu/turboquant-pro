@@ -39,8 +39,9 @@ profile:
   what keeps the radius finite, and ``n_floored`` reports how many directions
   it decided.
 
-Report schema ``turboquant-pro/geometry-profile`` version 1. Field names are
-API: additions only, never renames (the anatomy report's rule).
+Report schema ``turboquant-pro/geometry-profile`` version 2. Version 2 records
+the retrieval metric and defines reverse-kNN hubness in that metric. Field
+names are API: additions only, never renames (the anatomy report's rule).
 """
 
 from __future__ import annotations
@@ -48,8 +49,6 @@ from __future__ import annotations
 import hashlib
 
 import numpy as np
-
-from .anatomy import knn_exact
 
 __all__ = [
     "Whitener",
@@ -184,8 +183,41 @@ def fit_whitener(
     return Whitener(mean, ev, vec, a, eig_floor, n_floored, n)
 
 
+def _knn_excluding_rows(
+    base: np.ndarray,
+    rows: np.ndarray,
+    k: int,
+    metric: str,
+    *,
+    block: int = 1024,
+) -> np.ndarray:
+    """Exact, tie-stable top-k rows with each query's source row excluded."""
+    from .metrics import check_metric, exact_scores
+
+    check_metric(metric)
+    n = len(base)
+    result = np.empty((len(rows), k), dtype=np.int64)
+    for start in range(0, len(rows), block):
+        batch_rows = rows[start : start + block]
+        scores = exact_scores(base[batch_rows], base, metric)
+        scores[np.arange(len(batch_rows)), batch_rows] = -np.inf
+        for local, row_scores in enumerate(scores):
+            boundary = np.partition(row_scores, n - k)[n - k]
+            better = np.flatnonzero(row_scores > boundary)
+            tied = np.flatnonzero(row_scores == boundary)
+            candidates = np.concatenate([better, tied[: k - len(better)]])
+            order = np.lexsort((candidates, -row_scores[candidates]))
+            result[start + local] = candidates[order][:k]
+    return result
+
+
 def reverse_knn_counts(
-    base: np.ndarray, k: int, *, sample: int | None = None, seed: int = 0
+    base: np.ndarray,
+    k: int,
+    *,
+    sample: int | None = None,
+    seed: int = 0,
+    metric: str = "l2",
 ) -> tuple[np.ndarray, dict]:
     """Reverse-kNN occurrence counts N_k of every base row.
 
@@ -196,23 +228,24 @@ def reverse_knn_counts(
     """
     base = np.ascontiguousarray(base, dtype=np.float32)
     n = len(base)
-    if k >= n:
+    if not 0 < k < n:
         raise ValueError(f"k={k} must be smaller than the corpus ({n} rows)")
     if sample is None or sample >= n:
-        _, idx = knn_exact(base, base, k, exclude_self=True)
+        rows = np.arange(n, dtype=np.int64)
+        idx = _knn_excluding_rows(base, rows, k, metric)
         counts = np.bincount(idx.ravel(), minlength=n).astype(np.float64)
-        return counts, {"estimator": "exact", "n_query_rows": n}
+        return counts, {"estimator": "exact", "n_query_rows": n, "metric": metric}
+    if not 0 < sample < n:
+        raise ValueError(f"sample={sample} must be positive")
     rng = np.random.default_rng(seed)
     rows = np.sort(rng.choice(n, size=sample, replace=False))
-    _, idx = knn_exact(base, base[rows], k + 1)
-    # drop each query row's own index (it is its own nearest neighbour)
-    keep = idx != rows[:, None]
-    picked = np.stack([r[m][:k] for r, m in zip(idx, keep)])
-    counts = np.bincount(picked.ravel(), minlength=n).astype(np.float64) * (n / sample)
+    idx = _knn_excluding_rows(base, rows, k, metric)
+    counts = np.bincount(idx.ravel(), minlength=n).astype(np.float64) * (n / sample)
     return counts, {
         "estimator": "sampled",
         "n_query_rows": int(sample),
         "scale": n / sample,
+        "metric": metric,
     }
 
 
@@ -240,6 +273,7 @@ def geometry_profile(
     anti_quantile: float = 0.10,
     top: int = 20,
     seed: int = 0,
+    metric: str = "l2",
 ) -> tuple[dict, Whitener, np.ndarray]:
     """Profile a corpus. Returns ``(profile, whitener, counts)``.
 
@@ -254,8 +288,10 @@ def geometry_profile(
         base, shrinkage=shrinkage, eig_floor=eig_floor, sample=sample, seed=seed
     )
     radius = w.radius(base)
-    counts, est = reverse_knn_counts(base, k, sample=sample, seed=seed)
-    counts2k, _ = reverse_knn_counts(base, min(2 * k, n - 1), sample=sample, seed=seed)
+    counts, est = reverse_knn_counts(base, k, sample=sample, seed=seed, metric=metric)
+    counts2k, _ = reverse_knn_counts(
+        base, min(2 * k, n - 1), sample=sample, seed=seed, metric=metric
+    )
 
     r_lo, r_hi = np.quantile(radius, central_quantile), np.quantile(
         radius, 1.0 - central_quantile
@@ -284,11 +320,12 @@ def geometry_profile(
 
     profile = {
         "schema": "turboquant-pro/geometry-profile",
-        "schema_version": 1,
+        "schema_version": 2,
         "tool_version": __version__,
         "n_base": int(n),
         "dim": int(d),
         "k": int(k),
+        "metric": metric,
         "seed": int(seed),
         "dataset_sha256": _sha256_rows(base),
         "estimator": est,

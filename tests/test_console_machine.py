@@ -305,7 +305,8 @@ def test_memory_levels_and_rates(tree):
     assert m["cached"] == (3_000_000 + 500_000) * 1024
     assert m["swap_used"] == 1_000_000 * 1024 and m["dirty"] == 2048 * 1024
     assert m["major_faults_per_s"] == 30.0
-    assert m["swap_in_Bps"] == 5.0 * os.sysconf("SC_PAGE_SIZE")
+    page_size = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+    assert m["swap_in_Bps"] == 5.0 * page_size
 
 
 def test_temperatures_in_degrees_with_only_plausible_limits(tree):

@@ -82,6 +82,7 @@ REQUIRED_FILES = (
     "expected_exact.json",
     "observed_tqp.json",
     "environment.json",
+    "replay.sh",
 )
 
 
@@ -414,25 +415,74 @@ def _write_bundle(
 def _read_bundle(case_dir: Path) -> dict:
     """Verify and load a bundle, or raise BundleError: it fails closed."""
     case_dir = Path(case_dir)
+    if case_dir.is_symlink() or not case_dir.is_dir():
+        raise BundleError(f"{case_dir}: bundle must be a regular directory")
     ck = case_dir / "checksums.txt"
-    if not ck.is_file():
+    if ck.is_symlink() or not ck.is_file():
         raise BundleError(f"{case_dir}: no checksums.txt")
     listed = {}
     for line in ck.read_text(encoding="utf-8").splitlines():
         parts = line.split()
         if len(parts) != 2:
             raise BundleError(f"{ck}: malformed line {line!r}")
-        listed[parts[1]] = parts[0]
+        digest, name = parts
+        if (
+            not name
+            or Path(name).name != name
+            or name == "checksums.txt"
+            or name in listed
+        ):
+            kind = "duplicate" if name in listed else "unsafe"
+            raise BundleError(f"{ck}: {kind} path {name!r}")
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise BundleError(f"{ck}: malformed digest for {name!r}")
+        listed[name] = digest
     missing = [f for f in REQUIRED_FILES if f not in listed]
     if missing:
         raise BundleError(f"{case_dir}: checksums.txt does not cover {missing}")
+    actual = {path.name for path in case_dir.iterdir()}
+    expected = set(listed) | {"checksums.txt"}
+    if actual != expected:
+        extras = sorted(actual - expected)
+        missing_files = sorted(expected - actual)
+        raise BundleError(
+            f"{case_dir}: unexpected files {extras}; missing files {missing_files}"
+        )
     for name, digest in listed.items():
         p = case_dir / name
-        if not p.is_file():
+        if p.is_symlink() or not p.is_file():
             raise BundleError(f"{case_dir}: {name} is missing")
         if _sha256_file(p) != digest:
             raise BundleError(f"{case_dir}: {name} does not match its checksum")
-    case = json.loads((case_dir / "case.json").read_text(encoding="utf-8"))
+    try:
+        case = json.loads((case_dir / "case.json").read_text(encoding="utf-8"))
+        query = np.load(case_dir / "query.npy", allow_pickle=False)
+        corpus = (
+            np.load(case_dir / "corpus.npy", allow_pickle=False)
+            if "corpus.npy" in listed
+            else None
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        raise BundleError(f"{case_dir}: invalid replay payload: {error}") from error
+    if (
+        not np.issubdtype(query.dtype, np.number)
+        or np.issubdtype(query.dtype, np.complexfloating)
+        or query.ndim != 1
+        or not np.isfinite(query).all()
+    ):
+        raise BundleError(f"{case_dir}: query.npy must be a finite real numeric vector")
+    if corpus is not None and (
+        not np.issubdtype(corpus.dtype, np.number)
+        or np.issubdtype(corpus.dtype, np.complexfloating)
+        or corpus.ndim != 2
+        or not len(corpus)
+        or corpus.shape[1] != len(query)
+        or not np.isfinite(corpus).all()
+    ):
+        raise BundleError(
+            f"{case_dir}: corpus.npy must be a finite real numeric matrix "
+            "matching query.npy"
+        )
     if (
         case.get("schema") != CASE_SCHEMA
         or case.get("schema_version") != CASE_SCHEMA_VERSION
@@ -443,8 +493,8 @@ def _read_bundle(case_dir: Path) -> dict:
         )
     return {
         "case": case,
-        "query": np.load(case_dir / "query.npy"),
-        "corpus": np.load(case_dir / "corpus.npy") if "corpus.npy" in listed else None,
+        "query": query,
+        "corpus": corpus,
     }
 
 
@@ -502,6 +552,7 @@ def run_campaign(
         shrinkage=shrinkage,
         eig_floor=eig_floor,
         seed=seed,
+        metric=metric,
     )
     _write_json(out / "geometry.json", profile)
     geometry_sha = _sha256_file(out / "geometry.json")

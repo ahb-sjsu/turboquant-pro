@@ -168,7 +168,9 @@ def test_only_a_cli_run_stamps_an_invocation(capsys):
     assert cli._ARGV is None  # main() leaves no argv behind
 
 
-def test_the_commit_is_the_package_source_not_the_shell_repository(monkeypatch):
+def test_the_commit_is_the_package_source_not_the_shell_repository(
+    monkeypatch, tmp_path
+):
     INV.source_commit.cache_clear()
     calls = []
 
@@ -181,7 +183,7 @@ def test_the_commit_is_the_package_source_not_the_shell_repository(monkeypatch):
         return " M turboquant_pro/cli.py"  # status: a local change
 
     monkeypatch.setattr(INV, "_git", fake_git)
-    monkeypatch.chdir(Path.home())  # the shell is somewhere else entirely
+    monkeypatch.chdir(tmp_path)  # the shell is somewhere else entirely
     assert INV.source_commit() == ("abc123", True)
     assert all(cwd == PKG.resolve() for _, cwd in calls)
 

@@ -106,6 +106,10 @@ def test_keys_actions_and_inspect(eng):
     assert "unknown op" in eng.handle({"op": "bogus"})["error"]
 
 
+@pytest.mark.skipif(
+    not hasattr(E.socketserver, "UnixStreamServer"),
+    reason="the terminal transport requires Unix domain sockets",
+)
 def test_the_socket_is_private_and_answers_line_by_line(eng):
     d = tempfile.mkdtemp(prefix="tqp-console-")
     try:

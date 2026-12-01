@@ -880,6 +880,8 @@ def in_foreground(fd: int = 0) -> bool:
     """True when this process's group owns its terminal (job control)."""
     import os
 
+    if not hasattr(os, "tcgetpgrp") or not hasattr(os, "getpgrp"):
+        return False
     try:
         return os.tcgetpgrp(fd) == os.getpgrp()
     except OSError:  # no terminal
