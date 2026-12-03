@@ -60,7 +60,10 @@ configurations on that arm.
 | dbpedia-ada002-1m | 222,873 | 1.03 |
 | dbpedia-3large-1536-1m | 233,882 | 1.09 |
 
-The scorer returned no ratio for glove-100 and nytimes-256. The reason was not investigated for this report.
+The scorer returned no ratio for glove-100 and nytimes-256 because its grid cost for those arms summed to zero
+(`score.grid_cost` adds `usage.mean_cpu_cores x usage.wall_s` over the arm's reachable cells): their grid cells
+carry no CPU usage record. They probably ran before CPU metering was added to `cell.py` on 2026-09-15; that was
+not checked.
 On the four arms with a ratio, none is at or below 10%, so K could not have passed whatever those two are.
 
 ## Calibration
@@ -78,10 +81,69 @@ needed (P1).
 - **K fails:** P0 fails its exit test (`DESIGN_planner.md` section 6). Successive halving and priors do not keep
   planning cheap, and the search design changes before any claim.
 - **R fails:** the caveat "not a validated one" stays. The failing runs are to be diagnosed by the stage at which
-  the best configuration left the search (prior, halving, frontier, verification). That diagnosis is not done
-  here.
+  the best configuration left the search (prior, halving, frontier, verification). The diagnosis is below.
 - **C inconclusive:** no consequence is registered for this outcome. One violation above the cap.
 - **Full-scale calibration poor:** reported as the need for a declared scaling law, not as a P0 failure.
+
+## Diagnosis of the failing runs (added 2026-12-03)
+
+Produced by `python benchmarks/planner_exit/diagnose.py` from the committed records and `scored.json`. For each
+of the 13 runs with regret it finds the configuration the grid says was right, and reports where that
+configuration left the planner's search and the planner's own evidence about it. "n=500" is the number of
+planning queries.
+
+| arm | run | outcome | planner chose (its evidence) | should have chosen | where it left the search | the planner's evidence on it |
+|---|---|---|---|---|---|---|
+| dbpedia-ada002-1m | F99 | floor missed | opq-m96 (mean 0.9972, bound 0.9960, n=500; 96.0 B) | tq-d384-b3 | verification | mean 0.9970, bound 0.9958, n=500; 148.0 B |
+| deep-image-96-angular | B2 | loses 0.176 | opq-m24 (mean 0.9834, bound 0.9802, n=500; 24.0 B) | tq-d96-b2 | halving round 1 (n=17500) | mean 0.9742, bound 0.9701, n=500; 28.0 B |
+| deep-image-96-angular | B3 | loses 0.148 | opq-m32 (mean 0.9982, bound 0.9972, n=500; 32.0 B) | tq-d96-b3 | frontier | mean 0.9816, bound 0.9777, n=500; 40.0 B |
+| deep-image-96-angular | B4 | loses 0.035 | opq-m48 (mean 1.0000, bound 1.0000, n=500; 48.0 B) | tq-d96-b4 | frontier | mean 0.9992, bound 0.9982, n=500; 52.0 B |
+| deep-image-96-angular | F90 | floor missed | opq-m24 (mean 0.9834, bound 0.9802, n=500; 24.0 B) | tq-d96-b3 | frontier | mean 0.9816, bound 0.9777, n=500; 40.0 B |
+| deep-image-96-angular | F95 | floor missed | opq-m24 (mean 0.9834, bound 0.9802, n=500; 24.0 B) | tq-d96-b3 | frontier | mean 0.9816, bound 0.9777, n=500; 40.0 B |
+| deep-image-96-angular | F99 | floor missed | opq-m32 (mean 0.9982, bound 0.9972, n=500; 32.0 B) | tq-d96-b4 | frontier | mean 0.9992, bound 0.9982, n=500; 52.0 B |
+| glove-100-angular | B2 | loses 0.040 | opq-m25 (mean 0.9540, bound 0.9486, n=500; 25.0 B) | tq-d100-b2 | halving round 2 (n=35000) | mean 0.9218, bound 0.9140, n=500; 29.0 B |
+| glove-100-angular | B3 | loses 0.122 | opq-m25 (mean 0.9540, bound 0.9489, n=500; 25.0 B) | tq-d100-b3 | verification | mean 0.9916, bound 0.9892, n=500; 43.0 B |
+| glove-100-angular | F90 | floor missed | opq-m25 (mean 0.9540, bound 0.9489, n=500; 25.0 B) | tq-d100-b2 | frontier | mean 0.8996, bound 0.8910, n=500; 29.0 B |
+| glove-100-angular | F95 | floor missed | pq-m25 (mean 0.9566, bound 0.9515, n=500; 25.0 B) | tq-d100-b3 | verification | mean 0.9916, bound 0.9892, n=500; 43.0 B |
+| nytimes-256-angular | F99 | should have abstained | tq-d256-b3 (mean 0.9956, bound 0.9938, n=500; 100.0 B) | none (abstain) | n/a |  |
+| wiki1024-10m | F99 | floor missed | tq-d256-b3 (mean 0.9936, bound 0.9916, n=500; 100.0 B) | opq-m128 | verification | mean 1.0000, bound 1.0000, n=500; 128.0 B |
+
+Stage at which the right configuration left the search, over the failing runs: frontier: 6, verification: 4, halving: 2, n/a: 1.
+
+**Reading.**
+
+- **No right configuration was lost to the prior**, and none was missing from the candidates. The search ran as
+  designed in every failing run.
+- **In 11 of the 13 runs the planner's own evidence favoured its choice.** On its 100,000-row sample the chosen
+  configuration scored higher than the right one, or cleared the floor at fewer bytes. Six right configurations
+  were dropped at the frontier as "dominated on both stored bytes and consumer quality", two in a halving round
+  for scoring below the round's best interval, and three cleared the floor on held-out data but were not the
+  cheapest to do so.
+- **The sample's ranking does not hold at full scale.** deep-image-96, budget B2: the planner measured OPQ m=24
+  at 0.983 and TurboQuant 2-bit at 0.974 (in its first halving round, 17,500 rows). On the 10-million-row corpus
+  the campaign measured TurboQuant 2-bit at 0.863 (`RESULTS_rabitq_public.md`), and the scorer puts OPQ m=24
+  0.176 below it, so about 0.688. OPQ lost about 0.30 from sample to corpus; TurboQuant at 3 bits moved from
+  0.982 on the sample to 0.982 on the corpus. The same pattern holds on glove-100: TurboQuant 3-bit is 0.992 on
+  the sample and 0.988 on the corpus, while the chosen OPQ m=25, 0.954 on the sample, is 0.122 below it on the
+  corpus.
+- **nytimes-256 F99** is the same failure seen from the other side. On the sample TurboQuant 3-bit cleared 0.99
+  (bound 0.994). On the corpus it scores 0.982 and no reachable configuration clears 0.99, so the correct answer
+  was to abstain.
+- **glove-100 B3 is a byte-accounting mismatch, not a search failure.** The planner excluded TurboQuant 3-bit
+  because it measured 43.0 stored bytes against the 42-byte budget. The campaign counts the same configuration
+  at 42 bytes. On the planner's own evidence it would have won (bound 0.989 against 0.949).
+
+**What this means for the registered consequences.** R failed because the planner ranks candidates on a
+100,000-row sample and that ranking changes with corpus size, most for PQ and OPQ on the two low-dimensional
+arms. This is the same gap the full-scale calibration reading shows (36 of 40), and section 6 names its remedy:
+a declared scaling law (P1). On this evidence, changing the halving schedule or the priors alone would not have changed these choices: the
+sample itself ranks them this way.
+One defect is independent of scale and can be fixed now: the one-byte difference between the planner's and the
+campaign's byte accounting for TurboQuant at 100 dimensions and 3 bits.
+
+Limits of this diagnosis: the corpus-scale figures for OPQ are derived (the campaign's TurboQuant mean minus the
+scorer's regret), not read directly; and whether a larger planning sample would restore the right ranking was
+not tested.
 
 ## What the table shows, without diagnosis
 
