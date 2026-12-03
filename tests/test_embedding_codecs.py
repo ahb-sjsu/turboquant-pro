@@ -72,6 +72,25 @@ def test_tq_bytes_are_the_campaigns(bits, out_dim):
     assert "shared_bytes" in acct  # the pipeline is reported, not charged
 
 
+@pytest.mark.parametrize("d", [96, 100, 101, 104])
+@pytest.mark.parametrize("bits", [2, 3, 4])
+def test_declared_tq_bytes_are_the_stored_bytes(d, bits):
+    """The declared size is what the container stores, at every dimension. The 3-bit
+    stream pads to whole 8-value groups, so at d = 100 it stores 39 code bytes where
+    ceil(3 d / 8) says 38: the one-byte gap behind the exit test's glove-100 B3 run."""
+    n = 300  # the codec's PCA needs at least d rows
+    c = TQEmbeddingCodec(bits=bits, seed=1).compress(_unit(n, d))
+    assert container_bytes(c)["total_bytes"] / n == tq_bytes_per_vector(d, bits)
+    assert tq_bytes_per_vector(d, bits) >= math.ceil(d * bits / 8) + 4
+
+
+def test_three_bits_at_100_dimensions_stores_43_bytes():
+    assert tq_bytes_per_vector(100, 3) == 43
+    assert math.ceil(100 * 3 / 8) + 4 == 42
+    caps = TQEmbeddingCodec(bits=3, out_dim=100, dim=100).capabilities()
+    assert caps["bytes_per_vector"] == 43
+
+
 def test_tq_roundtrip_shape_and_quality():
     x = _unit(400, 64)
     codec = TQEmbeddingCodec(bits=4)

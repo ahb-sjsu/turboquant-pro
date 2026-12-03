@@ -129,17 +129,23 @@ Stage at which the right configuration left the search, over the failing runs: f
 - **nytimes-256 F99** is the same failure seen from the other side. On the sample TurboQuant 3-bit cleared 0.99
   (bound 0.994). On the corpus it scores 0.982 and no reachable configuration clears 0.99, so the correct answer
   was to abstain.
-- **glove-100 B3 is a byte-accounting mismatch, not a search failure.** The planner excluded TurboQuant 3-bit
-  because it measured 43.0 stored bytes against the 42-byte budget. The campaign counts the same configuration
-  at 42 bytes. On the planner's own evidence it would have won (bound 0.989 against 0.949).
+- **glove-100 B3 is a byte-accounting mismatch, not a search failure, and the planner's count was the right
+  one** (corrected 2026-12-03). The planner excluded TurboQuant 3-bit because it measured 43.0 stored bytes
+  against the 42-byte budget. That is what the codec stores: the 3-bit code stream pads to whole 8-value groups,
+  so 100 dimensions take 39 bytes, not the 38 that `ceil(3 x 100 / 8)` gives, plus 4 for the norm. The campaign's
+  cells, and the registered budget, used the formula `ceil(d b / 8) + 4` = 42. So the grid's "best within
+  budget" for this run is a configuration that does not fit the budget when its bytes are measured. Every other
+  grid dimension is a multiple of 8, where the formula and the stored size agree. The declared size now equals
+  the stored size (`tq_bytes_per_vector`, with tests). The registered harness and this run's verdict are not
+  changed: R fails without it (deep-image-96 B2 and B3 each lose by more than 0.10).
 
 **What this means for the registered consequences.** R failed because the planner ranks candidates on a
 100,000-row sample and that ranking changes with corpus size, most for PQ and OPQ on the two low-dimensional
 arms. This is the same gap the full-scale calibration reading shows (36 of 40), and section 6 names its remedy:
 a declared scaling law (P1). On this evidence, changing the halving schedule or the priors alone would not have changed these choices: the
 sample itself ranks them this way.
-One defect is independent of scale and can be fixed now: the one-byte difference between the planner's and the
-campaign's byte accounting for TurboQuant at 100 dimensions and 3 bits.
+One defect was independent of scale: the declared byte formula for TurboQuant under-counted by one byte at 100
+dimensions and 3 bits. It is fixed (see glove-100 B3 above).
 
 Limits of this diagnosis: the corpus-scale figures for OPQ are derived (the campaign's TurboQuant mean minus the
 scorer's regret), not read directly; and whether a larger planning sample would restore the right ranking was

@@ -34,7 +34,6 @@ Typical usage::
 from __future__ import annotations
 
 import logging
-import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
@@ -924,8 +923,10 @@ class PCAMatryoshkaPipeline:
             Dict with original_mb, compressed_mb, ratio, saved_mb.
         """
         original = n_embeddings * input_dim * 4  # float32
-        # Packed: ceil(output_dim * bits / 8) + 4 bytes norm
-        packed_per = math.ceil(output_dim * bits / 8) + 4
+        # Packed code stream (padded to whole groups) + 4 bytes norm
+        from .packed_codes import packed_nbytes
+
+        packed_per = packed_nbytes(output_dim, bits) + 4
         compressed = n_embeddings * packed_per
 
         original_mb = original / (1024 * 1024)

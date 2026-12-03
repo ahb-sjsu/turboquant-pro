@@ -13,8 +13,12 @@ accounting, so a plan and the campaign's exhaustive grid price a
 configuration identically:
 
 - ``tq_embedding``: :class:`PCAMatryoshka` to ``out_dim``, then TurboQuant
-  scalar codes at ``bits``. Bytes: packed codes ``ceil(d' b / 8)`` plus one
-  fp32 norm.
+  scalar codes at ``bits``. Bytes: the packed code stream
+  (:func:`turboquant_pro.packed_codes.packed_nbytes`) plus one fp32 norm. The
+  stream pads to whole groups, so at 3 bits it is ``3 * ceil(d' / 8)`` bytes:
+  one more than ``ceil(3 d' / 8)`` when ``d' mod 8`` is 1 to 5 (39, not 38, at
+  ``d' = 100``). The campaign's cells used ``ceil(d' b / 8) + 4``, which agrees
+  on every grid dimension but 100.
 - ``faiss_pq`` / ``faiss_opq``: faiss ``PQ{m}x8`` / ``OPQ{m},PQ{m}x8``, inner
   product. Bytes: ``m``.
 - ``faiss_rabitq``: faiss flat ``RaBitQ{b}``, inner product, unquantized
@@ -42,12 +46,12 @@ building one raises ``ImportError`` and the planner records the codec as
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
+from .packed_codes import packed_nbytes
 from .plugins import TARGET_EMBEDDING, PluginSpec, register
 
 __all__ = [
@@ -75,7 +79,15 @@ class EmbeddingContainer:
 
 
 def tq_bytes_per_vector(out_dim: int, bits: int) -> int:
-    return int(math.ceil(out_dim * bits / 8)) + 4
+    """Bytes the codec stores per vector: the packed code stream plus an fp32 norm.
+
+    This is what :func:`turboquant_pro.planner.container_bytes` measures on a
+    compressed container. It was ``ceil(out_dim * bits / 8) + 4`` until
+    2026-12-03, which under-counted by one byte at 3 bits whenever
+    ``out_dim mod 8`` is 1 to 5 (the planner exit test's glove-100 B3 run: a
+    declared 42 against a stored 43).
+    """
+    return packed_nbytes(out_dim, bits) + 4
 
 
 def _as_rows(x: np.ndarray) -> np.ndarray:
