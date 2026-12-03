@@ -2,3 +2,6 @@
 *.tqe binary
 *.npz binary
 *.tqpw binary
+
+# Planner exit-test records are hashed in MANIFEST.sha256; never convert their line endings.
+benchmarks/planner_exit/records/** -text
