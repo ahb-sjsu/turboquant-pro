@@ -172,3 +172,50 @@ not tested.
   byte-identical to what the registered loader reads (`benchmarks/planner_exit/rowpack.py`).
 - The records were committed (`cfed727`) before the scorer read any grid result, as section 5.3 requires.
 - Record CPU seconds time the planning call only, on NRP pods at 2 CPU.
+
+## Larger planning samples (exploratory, added 2026-12-03)
+
+Not preregistered and not part of the exit test. `benchmarks/planner_exit/scale_curve.py` (commit d85b766) scores
+named configurations with the planner's own evaluation (`run.fresh_estimate`: 500 planning queries, top 10 with
+5x exact rerank, against the exact top 10 within the sample) on nested random samples of growing size. Run on
+NRP, one Job per arm. Figures are means over the 500 queries.
+
+| arm | configuration | 30,000 rows | 100,000 rows | about 300,000 rows | campaign, full corpus |
+|---|---|---|---|---|---|
+| deep-image-96 (10 M) | OPQ m=24 (chosen in B2) | 0.983 | 0.953 | 0.910 | about 0.688 |
+| | TurboQuant 2-bit (right for B2) | 0.961 | 0.907 | 0.850 | 0.863 |
+| | OPQ m=32 (chosen in B3) | 0.998 | 0.987 | 0.970 | |
+| | TurboQuant 3-bit (right for B3) | 0.995 | 0.978 | 0.947 | 0.982 |
+| glove-100 (1.18 M) | OPQ m=25 (chosen in B2, B3) | 0.946 | 0.921 | 0.897 | |
+| | PQ m=25 | 0.948 | 0.921 | 0.893 | |
+| | TurboQuant 2-bit (right for B2) | 0.923 | 0.888 | 0.870 | |
+| | TurboQuant 3-bit (right for B3) | 0.988 | 0.978 | 0.970 | 0.988 |
+| nytimes-256 (290 k) | TurboQuant 3-bit (chosen in F99) | 0.995 | 0.992 | 0.983 (289,000: the corpus) | 0.982 |
+| | OPQ m=64 | 0.981 | 0.974 | 0.969 | |
+| | TurboQuant 4-bit | 0.998 | 0.994 | 0.988 | |
+
+The third size is 300,000 rows on deep-image-96 and glove-100. The campaign column repeats the figures quoted in
+the diagnosis above.
+
+What this shows.
+
+- **A larger sample did not restore the grid's ranking, up to 300,000 rows.** On deep-image-96 the planner's
+  figure puts OPQ m=24 ahead of TurboQuant 2-bit at every size, and the lead grows: 0.022, 0.046, 0.060. On
+  glove-100 OPQ m=25 leads TurboQuant 2-bit by 0.023, 0.033 and 0.027. The campaign has TurboQuant ahead on both.
+- **On nytimes-256 the sample explains the failure.** At the whole corpus the planner's figure for TurboQuant
+  3-bit is 0.983, the campaign's 0.982, and the 0.99 floor is missed. At 100,000 rows it read 0.992. A sample
+  the size of the corpus would have abstained.
+- **The planner's figure for TurboQuant falls below the campaign's full-corpus figure well before the full
+  corpus.** deep-image-96 at 300,000 rows: 0.850 against 0.863 at 10 million (2-bit), 0.947 against 0.982
+  (3-bit). glove-100 at 300,000 rows: 0.970 against 0.988 at 1.18 million. Recall at a fixed code is expected to
+  fall as the corpus grows, so a sample-size effect alone does not produce this. The two pipelines are not
+  measuring TurboQuant the same way on these two arms. The cause is not established here. On nytimes-256 the two
+  agree.
+
+So the diagnosis's sentence "the sample's ranking does not hold at full scale" needs a second reading for the
+low-dimensional arms: part of the difference is between the planner's evaluation of a TurboQuant configuration
+and the campaign's, and that has to be found before any scaling law is fitted.
+
+Limits of this run. Sizes above 300,000 were not reached: the evaluation holds about 10 KB per sample row, and
+the Jobs for 1 million rows (glove-100, deep-image-96) ran out of memory at 4 and 12 GiB. A chunked evaluator is
+needed to go further. One seed, one random order (20261203).
