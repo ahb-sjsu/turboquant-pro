@@ -93,6 +93,28 @@ pub fn parse_directory(bytes: &[u8], magic: [u8; 4]) -> Result<Directory> {
     Ok(Directory { magic, version, reserved, sections })
 }
 
+/// Every section lies after the directory, inside the file, and apart from every other, as `index_file._check_layout`
+/// requires. A writer never produces anything else; a reader that trusted a hostile directory could be told to read
+/// one region thousands of times (issue #367).
+pub fn check_layout(directory: &Directory, size: u64) -> Result<()> {
+    let mut refs: Vec<&SectionRef> = directory.sections.iter().collect();
+    refs.sort_by_key(|s| (s.offset, s.length));
+    let mut prev_end = (FIXED_HEADER + directory.sections.len() * ENTRY_SIZE) as u64;
+    let mut prev_name = "the section directory".to_string();
+    for s in refs {
+        if s.offset < prev_end {
+            return Err(Error::SectionOverlap { section: s.name.clone(), other: prev_name });
+        }
+        let end = s.offset.saturating_add(s.length);
+        if end > size {
+            return Err(Error::SectionOutOfBounds { section: s.name.clone(), end, size });
+        }
+        prev_end = end;
+        prev_name = format!("section {:?}", s.name);
+    }
+    Ok(())
+}
+
 /// A whole container in memory, every section's CRC32 verified.
 #[derive(Debug, Clone)]
 pub struct Container {
@@ -105,6 +127,7 @@ impl Container {
     pub fn parse(bytes: Vec<u8>, magic: [u8; 4]) -> Result<Container> {
         let directory = parse_directory(&bytes, magic)?;
         let size = bytes.len() as u64;
+        check_layout(&directory, size)?;
         for s in &directory.sections {
             let end = s.offset.saturating_add(s.length);
             if end > size {
@@ -193,5 +216,27 @@ mod tests {
         }
         let dup = write(3, &[("meta", b"{}"), ("meta", b"[]")]);
         assert_eq!(Container::parse(dup, MAGIC_TQIX).unwrap_err(), Error::DuplicateSection("meta".into()));
+    }
+
+    /// Point entry `i`'s offset at `offset`, keeping its length and CRC.
+    fn repoint(file: &mut [u8], i: usize, offset: u64) {
+        let e = FIXED_HEADER + i * ENTRY_SIZE + 32;
+        file[e..e + 8].copy_from_slice(&offset.to_le_bytes());
+    }
+
+    #[test]
+    fn sections_must_lie_apart_and_after_the_directory() {
+        // The red-team bomb in miniature: two entries naming one region. Each CRC would match, so only the layout
+        // check stops a reader re-reading it once per entry (65,535 times in the real file).
+        let data = [7u8; 16];
+        let mut file = write(3, &[("a", &data), ("b", &data)]);
+        let first = (FIXED_HEADER + 2 * ENTRY_SIZE) as u64;
+        repoint(&mut file, 1, first);
+        assert!(matches!(Container::parse(file, MAGIC_TQIX), Err(Error::SectionOverlap { .. })));
+
+        let mut inside = write(3, &[("a", &data)]);
+        repoint(&mut inside, 0, 4);
+        let err = Container::parse(inside, MAGIC_TQIX).unwrap_err();
+        assert_eq!(err, Error::SectionOverlap { section: "a".into(), other: "the section directory".into() });
     }
 }

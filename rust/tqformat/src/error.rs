@@ -37,6 +37,10 @@ pub enum Error {
     Meta(String),
     /// An I/O failure reading a file.
     Io(String),
+    /// A TQIX section starts inside the directory or overlaps another section.
+    SectionOverlap { section: String, other: String },
+    /// Decoding a batch would derive rotations costing more than the limit.
+    RotationBudget { rotations: usize, cost: f64, limit: f64 },
 }
 
 impl fmt::Display for Error {
@@ -73,6 +77,12 @@ impl fmt::Display for Error {
             Error::Json(m) => write!(f, "meta is not valid JSON: {m}"),
             Error::Meta(m) => write!(f, "meta: {m}"),
             Error::Io(m) => write!(f, "I/O: {m}"),
+            Error::SectionOverlap { section, other } => write!(f, "section {section:?} overlaps {other}"),
+            Error::RotationBudget { rotations, cost, limit } => write!(
+                f,
+                "decoding needs {rotations} distinct rotations costing {cost:.0} units (one unit = a 1024-dim QR), \
+                 over the limit of {limit:.0}"
+            ),
         }
     }
 }

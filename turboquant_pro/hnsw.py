@@ -768,8 +768,18 @@ class CompressedHNSW:
             A fully reconstructed ``CompressedHNSW`` index.
 
         Raises:
-            ValueError: If the file magic or TQ parameters do not match.
+            ValueError: If the file magic or TQ parameters do not match, or
+                the file is truncated or malformed.
         """
+        try:
+            return cls._load(path, tq)
+        except (struct.error, UnicodeDecodeError, IndexError, KeyError) as e:
+            raise ValueError(
+                f"{path}: truncated or malformed TQHNSW file ({type(e).__name__}: {e})"
+            ) from e
+
+    @classmethod
+    def _load(cls, path: str, tq: TurboQuantPGVector) -> CompressedHNSW:
         codec = ANSCodec()
 
         with open(path, "rb") as f:

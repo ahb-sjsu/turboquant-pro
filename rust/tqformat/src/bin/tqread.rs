@@ -5,12 +5,14 @@
 //! tqread decode FILE [OUT]    decode every TQE1 record to little-endian float32 rows (OUT, or stdout)
 //! ```
 //!
-//! Exit status 0 on success, 1 on a malformed file (the error is printed), 2 on bad usage.
+//! Exit status 0 on success, 1 on a malformed file (the error is printed), 2 on bad usage. `decode` refuses a batch
+//! whose distinct rotations would cost more than `TQREAD_MAX_ROTATION_COST` units (one unit = a 1024-dim QR; default
+//! 256) before deriving any.
 
 use std::io::Write;
 use std::process::ExitCode;
 
-use tqformat::decode::Decoder;
+use tqformat::decode::{check_rotation_budget, Decoder, DEFAULT_MAX_ROTATION_COST};
 use tqformat::index::Index;
 use tqformat::tqix::{Container, MAGIC_TQIX, MAGIC_TQPW};
 use tqformat::{tqe, Error};
@@ -61,9 +63,15 @@ fn info(path: &str) -> Result<(), Error> {
 
 fn decode(path: &str, out: Option<&str>) -> Result<(), Error> {
     let bytes = std::fs::read(path)?;
+    let recs = tqe::parse_batch(&bytes)?;
+    let limit = match std::env::var("TQREAD_MAX_ROTATION_COST") {
+        Ok(v) => v.parse::<f64>().map_err(|_| Error::Meta(format!("TQREAD_MAX_ROTATION_COST={v:?}")))?,
+        Err(_) => DEFAULT_MAX_ROTATION_COST,
+    };
+    check_rotation_budget(&recs, limit)?;
     let mut dec = Decoder::new();
     let mut buf = Vec::new();
-    for r in tqe::parse_batch(&bytes)? {
+    for r in recs {
         for v in dec.decode(&r)? {
             buf.extend_from_slice(&v.to_le_bytes());
         }

@@ -35,6 +35,14 @@
   cache salt, multimodal hashes), and the connector builds its profile from the vLLM config plus the facts stated
   under `kv_connector_extra_config["identity"]`.
 - **README** (#373): the first command is `tqp replay embedding_glove_recall`, and CI runs it verbatim.
+- **Hostile files** (#367). Readers refuse a TQE1 record with `dim = 0` or a code block too short for its `dim`
+  before deriving a rotation (now a FORMAT_SPEC conformance rule). `contrib/tqe1_reader.py` caches dense rotations
+  and, like `tqread decode`, refuses a batch whose distinct rotations cost more than four 4096-dimension QRs
+  (`max_rotation_cost`, `TQREAD_MAX_ROTATION_COST`). A CRC-valid `meta` that is not an object, nests too deep, lacks
+  keys or misstates `n_rows` is an `IndexCorruptionError`; truncated HNSW files raise `ValueError`. The Rust reader
+  gains the section-layout check, checked size arithmetic and a JSON nesting limit. A malformed-file corpus
+  (`tests/malformed/make_corpus.py`) runs against the Python readers in CI and the Rust reader in the rust-reader
+  workflow.
 - `turboquant-pro model` takes `--trust-remote-code`, as `tqp trace` does; it is off by default.
 - `tq_bulk_compress` (pgext) reads table and column names as SQL reads them, so quoted and schema-qualified
   names work, inserts the vectors it compressed, and stops on the first error. New SQL tests run in the

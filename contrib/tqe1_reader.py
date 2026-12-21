@@ -38,6 +38,7 @@ Library usage::
 from __future__ import annotations
 
 import argparse
+import functools
 import math
 import operator
 import struct
@@ -805,6 +806,16 @@ def parse_record(buf: bytes, offset: int = 0) -> tuple[TQERecord, int]:
     if bits not in _VALID_BITS:
         raise ValueError(f"unsupported bits {bits}; expected one of {_VALID_BITS}")
     codebook = _CODEBOOK_IDS[cb] if version == 3 else "legacy"
+    if dim < 1:
+        raise ValueError("TQE record has dim 0")
+    need = _code_bytes(dim, bits)
+    if codelen < need:
+        # Checked before anything is decoded: a short record must not cost a
+        # dim x dim rotation first.
+        raise ValueError(
+            f"TQE record's code block is {codelen} bytes; dim={dim} at {bits} "
+            f"bits needs {need}"
+        )
     end = offset + hsize + codelen
     if len(buf) < end:
         raise ValueError("truncated TQE record (codes shorter than codelen)")
@@ -831,6 +842,27 @@ def read_records(buf: bytes) -> list[TQERecord]:
 
 
 # ----------------------------------------------------------------- decoding
+def _code_bytes(dim: int, bits: int) -> int:
+    """SPEC: ``codelen = ceil(dim / g) * (g * bits / 8)``, ``g = 8 / gcd(8, bits)``."""
+    g = 8 // math.gcd(8, bits)
+    return -(-dim // g) * (g * bits // 8)
+
+
+def rotation_cost(dim: int, rotation: str) -> float:
+    """Relative cost of deriving one rotation: a dense ``qr`` rotation draws a
+    dim x dim Gaussian and factorises it, about ``dim**3`` work; the others are
+    near free. In units of one 1024-dimension QR."""
+    if rotation == "qr" and dim <= 4096:
+        return (dim / 1024.0) ** 3
+    return 0.0
+
+
+# A file decodes only if its distinct rotations cost at most this many units:
+# four 4096-dimension QR rotations, or 256 at 1024. Records written by one
+# quantizer share one rotation; a file with many seeds is suspect.
+DEFAULT_MAX_ROTATION_COST = 256.0
+
+
 def _unpack_indices(codes: bytes, bits: int, dim: int) -> np.ndarray:
     """SPEC "Bit-packing": LSB-first indices, `dim` of them, `bits` each."""
     b = np.frombuffer(codes, dtype=np.uint8).astype(np.uint32)
@@ -865,15 +897,13 @@ def _unrotate(y: np.ndarray, dim: int, seed: int, rotation: str) -> np.ndarray:
     The rotation is fully determined by ``(dim, seed, rotation)``: SPEC "Rotation
     derivation" draws it from the frozen generator above, in the writer's order.
     """
+    if rotation == "qr" and dim <= 4096:  # full QR of a seeded float32 Gaussian
+        return y @ _dense_q(dim, seed)
     rng = default_rng(seed)
     if rotation == "hadamard":
         sign = rng.signs(dim).astype(np.float32)
         scale = np.float32(1.0 / math.sqrt(dim))
         return _fwht(y) * scale * sign
-    if dim <= 4096:  # full QR of a seeded float32 Gaussian matrix
-        g = rng.standard_normal((dim, dim)).astype(np.float32)
-        q, _ = np.linalg.qr(g)
-        return y @ q
     # structured rotation for very large dim: sign flip + permutation
     sign = rng.signs(dim).astype(np.float32)
     perm = rng.permutation(dim)
@@ -881,9 +911,38 @@ def _unrotate(y: np.ndarray, dim: int, seed: int, rotation: str) -> np.ndarray:
     return y[..., inv_perm] / sign
 
 
+@functools.lru_cache(maxsize=8)
+def _dense_q(dim: int, seed: int) -> np.ndarray:
+    """The dense ``qr`` rotation for ``(dim, seed)``, cached: records from one
+    quantizer share it, so a batch derives it once."""
+    g = default_rng(seed).standard_normal((dim, dim)).astype(np.float32)
+    q, _ = np.linalg.qr(g)
+    q.setflags(write=False)
+    return q
+
+
+def check_rotation_budget(
+    recs: list[TQERecord], max_cost: float = DEFAULT_MAX_ROTATION_COST
+) -> float:
+    """Refuse a batch whose distinct rotations cost more than ``max_cost``
+    units (see :func:`rotation_cost`) before deriving any; returns the cost."""
+    keys = {(r.dim, r.seed, r.rotation) for r in recs}
+    cost = sum(rotation_cost(d, rot) for d, _, rot in keys)
+    if cost > max_cost:
+        raise ValueError(
+            f"decoding needs {len(keys)} distinct rotations costing {cost:.0f} "
+            f"units (one unit = a 1024-dim QR), over the limit of {max_cost:.0f}; "
+            "pass a higher max_rotation_cost if the file is trusted"
+        )
+    return cost
+
+
 def decode(rec: TQERecord) -> np.ndarray:
     """SPEC "Decode algorithm" steps 1-4: record -> float32 vector."""
-    indices = _unpack_indices(rec.codes, rec.bits, rec.dim)
+    need = _code_bytes(rec.dim, rec.bits)
+    if len(rec.codes) < need:
+        raise ValueError(f"record holds {len(rec.codes)} code bytes; needs {need}")
+    indices = _unpack_indices(rec.codes[:need], rec.bits, rec.dim)
     table = _CODEBOOKS[rec.codebook][rec.bits]
     centroids = (table / math.sqrt(rec.dim)).astype(np.float32)
     y_hat = centroids[indices]
@@ -891,10 +950,17 @@ def decode(rec: TQERecord) -> np.ndarray:
     return (x_hat * np.float32(rec.norm)).astype(np.float32)
 
 
-def decode_file(path: str) -> np.ndarray:
-    """Decode every record in a batch file -> array of shape (n, dim)."""
+def decode_file(
+    path: str, max_rotation_cost: float = DEFAULT_MAX_ROTATION_COST
+) -> np.ndarray:
+    """Decode every record in a batch file -> array of shape (n, dim).
+
+    The batch's distinct rotations are costed first and the file refused if
+    they exceed ``max_rotation_cost`` (see :func:`check_rotation_budget`).
+    """
     with open(path, "rb") as f:
         recs = read_records(f.read())
+    check_rotation_budget(recs, max_rotation_cost)
     return np.stack([decode(r) for r in recs])
 
 
@@ -903,6 +969,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("path", help="a .tqe record/batch file")
     ap.add_argument("--out", help="write decoded vectors to this .npy")
+    ap.add_argument(
+        "--max-rotation-cost",
+        type=float,
+        default=DEFAULT_MAX_ROTATION_COST,
+        help="refuse to decode a file whose distinct rotations cost more "
+        "(units of one 1024-dim QR; default %(default)s)",
+    )
     a = ap.parse_args(argv)
     with open(a.path, "rb") as f:
         recs = read_records(f.read())
@@ -913,6 +986,7 @@ def main(argv: list[str] | None = None) -> int:
             f"codes={len(r.codes)}B"
         )
     if a.out:
+        check_rotation_budget(recs, a.max_rotation_cost)
         np.save(a.out, np.stack([decode(r) for r in recs]))
         print(f"decoded {len(recs)} vectors -> {a.out}")
     return 0

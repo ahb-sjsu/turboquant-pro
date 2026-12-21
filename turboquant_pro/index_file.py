@@ -38,6 +38,7 @@ Guarantees:
 
 from __future__ import annotations
 
+import json
 import os
 import struct
 import zlib
@@ -56,6 +57,22 @@ _NAME_LEN = 32
 
 class IndexCorruptionError(ValueError):
     """A TQIX file failed magic, structural, or CRC validation."""
+
+
+def load_meta(blob: bytes) -> dict:
+    """A container's ``meta`` section as a dict, or :class:`IndexCorruptionError`.
+
+    A CRC only proves the bytes are what was written; a hostile writer can
+    still make them bad UTF-8, bad JSON, JSON nested deep enough to exhaust
+    the parser's recursion, or something other than an object (issue #367).
+    """
+    try:
+        meta = json.loads(blob.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as e:
+        raise IndexCorruptionError(f"meta section is not valid JSON: {e}") from None
+    if not isinstance(meta, dict):
+        raise IndexCorruptionError("meta section is not a JSON object")
+    return meta
 
 
 @dataclass(frozen=True)

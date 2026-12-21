@@ -87,6 +87,15 @@ pub fn parse(buf: &[u8]) -> Result<Record<'_>> {
         _ => (Rotation::from_code(buf[16])?, Codebook::from_code(buf[17])?),
     };
     let codelen = u32::from_le_bytes(buf[hsize - 4..hsize].try_into().unwrap()) as usize;
+    // FORMAT_SPEC Conformance: refuse dim 0 and a code block too short for `dim` indices here, before a decoder could
+    // derive a rotation for a record it will reject (issue #367).
+    if dim == 0 {
+        return Err(Error::Truncated { what: "a record with dim 0".into() });
+    }
+    let needed = crate::bits::packed_nbytes(dim as usize, bits);
+    if codelen < needed {
+        return Err(Error::CodesTooShort { needed, got: codelen });
+    }
     let end = hsize + codelen;
     if buf.len() < end {
         return Err(Error::Truncated { what: "codes shorter than codelen".into() });

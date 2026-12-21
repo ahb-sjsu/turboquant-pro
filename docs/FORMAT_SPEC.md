@@ -235,6 +235,9 @@ representative `dim`:
   codebook, codes)` byte for byte;
 - bad magic, unknown version, unknown rotation or codebook values, and truncated
   records raise errors;
+- a record with `dim = 0`, or whose `codelen` is shorter than its `dim` indices
+  need, raises an error before anything is decoded (a reader must not derive a
+  rotation for a record it will reject);
 - decoding matches the reference decoder (the golden corpus's `expected.npz`):
   - `hadamard`, and `qr` with `dim > 4096`: bit-identical float32 values;
   - `qr` with `dim ≤ 4096`: every coordinate within `4 · 2^-23 · norm` of the

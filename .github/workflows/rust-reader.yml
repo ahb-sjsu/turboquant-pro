@@ -20,6 +20,7 @@ on:
       - "turboquant_pro/frozen_rng.py"
       - "turboquant_pro/_ziggurat_tables.py"
       - "tests/golden/**"
+      - "tests/malformed/**"
       - ".github/workflows/rust-reader.yml"
   pull_request:
     paths:
@@ -33,6 +34,7 @@ on:
       - "turboquant_pro/frozen_rng.py"
       - "turboquant_pro/_ziggurat_tables.py"
       - "tests/golden/**"
+      - "tests/malformed/**"
       - ".github/workflows/rust-reader.yml"
   schedule:
     - cron: "17 6 * * 1" # Mondays: reports a NumPy release that changes its streams
@@ -84,6 +86,14 @@ jobs:
       - name: Frozen rotation generator (Python)
         working-directory: .
         run: python -m pytest -q tests/test_frozen_rng.py
+
+      # Issue #367: every malformed file is an error, never a panic or minutes of work.
+      - name: Malformed corpus (Rust refuses what Python built)
+        env:
+          TQFORMAT_MALFORMED: ${{ runner.temp }}/malformed
+        run: |
+          python ../../tests/malformed/make_corpus.py "$TQFORMAT_MALFORMED"
+          cargo test --test malformed -- --nocapture
 
       - name: Write the conformance corpus (Python)
         working-directory: .

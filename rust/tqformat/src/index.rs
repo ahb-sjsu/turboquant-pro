@@ -161,7 +161,10 @@ impl Index {
             .map(|d| d.as_u64().map(|v| v as usize).ok_or_else(|| Error::Meta(format!("{name}: bad shape"))))
             .collect::<Result<Vec<usize>>>()?;
         let bytes = self.container.section(name).ok_or_else(|| Error::MissingSection(name.into()))?;
-        let want = shape.iter().product::<usize>() * dtype.itemsize();
+        let want = shape
+            .iter()
+            .try_fold(dtype.itemsize(), |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| Error::Meta(format!("{name}: shape {shape:?} overflows")))?;
         if bytes.len() != want {
             return Err(Error::Meta(format!("{name}: {} bytes, but dtype and shape say {want}", bytes.len())));
         }
@@ -194,8 +197,15 @@ impl Index {
         }
     }
 
+    /// `meta.n_rows`, which must equal the codes section's row count: it sizes allocations, so it is never taken on
+    /// trust (issue #367).
     fn n_rows(&self) -> Result<usize> {
-        Ok(self.meta.get("n_rows").and_then(Json::as_u64).ok_or_else(|| Error::Meta("n_rows".into()))? as usize)
+        let n = self.meta.get("n_rows").and_then(Json::as_u64).ok_or_else(|| Error::Meta("n_rows".into()))?;
+        let rows = self.array("codes")?.shape.first().copied().unwrap_or(0);
+        if n != rows as u64 {
+            return Err(Error::Meta(format!("n_rows is {n} but the codes section holds {rows} rows")));
+        }
+        Ok(rows)
     }
 
     /// The row ids, as `TQEIndex.open` reconstructs them: from `ids_arange_start` when a v3 index elided them, the
@@ -203,7 +213,11 @@ impl Index {
     pub fn ids(&self) -> Result<Vec<i64>> {
         if let Some(start) = self.meta.get("ids_arange_start") {
             let start = start.as_i64().ok_or_else(|| Error::Meta("ids_arange_start".into()))?;
-            return Ok((start..start + self.n_rows()? as i64).collect());
+            let end = i64::try_from(self.n_rows()?)
+                .ok()
+                .and_then(|n| start.checked_add(n))
+                .ok_or_else(|| Error::Meta("ids_arange_start + n_rows overflows".into()))?;
+            return Ok((start..end).collect());
         }
         if self.format_version() >= 2 {
             return self.array("ids")?.to_i64();

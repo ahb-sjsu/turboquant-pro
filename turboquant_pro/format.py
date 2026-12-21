@@ -60,6 +60,7 @@ from __future__ import annotations
 import operator
 import struct
 
+from .packed_codes import packed_nbytes
 from .pgvector import CompressedEmbedding
 
 MAGIC = b"TQE1"
@@ -239,6 +240,14 @@ def unpack(buf: bytes) -> tuple[CompressedEmbedding, int]:
         raise ValueError(f"unsupported TQE format version {version}")
     if bits not in _VALID_BITS:
         raise ValueError(f"unsupported bits {bits}; expected one of {_VALID_BITS}")
+    if dim < 1:
+        raise ValueError("TQE record has dim 0")
+    need = packed_nbytes(dim, bits)
+    if codelen < need:
+        raise ValueError(
+            f"TQE record's code block is {codelen} bytes; dim={dim} at {bits} "
+            f"bits needs {need}"
+        )
     end = hsize + codelen
     if len(buf) < end:
         raise ValueError("truncated TQE record (codes shorter than codelen)")

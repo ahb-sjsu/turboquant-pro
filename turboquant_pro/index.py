@@ -41,6 +41,7 @@ from .adc_index import ADCIndex, score_block
 from .codebooks import LEGACY, check_codebook
 from .index_file import (
     IndexCorruptionError,
+    load_meta,
     read_container,
     read_directory,
     read_section,
@@ -377,17 +378,28 @@ class TQEIndex:
         read of the file), or run ``tqp index verify``. A RAM open always checks
         every CRC.
         """
-        if mmap:
-            if verify:
-                verify_sections(path)
-            return cls._open_mmap(path)
+        if mmap and verify:
+            verify_sections(path)
+        try:
+            return cls._open_mmap(path) if mmap else cls._open_ram(path)
+        except (KeyError, TypeError, IndexError, AttributeError) as e:
+            # A CRC-valid meta that does not describe an index (a hostile or
+            # foreign writer): report it as corruption, not as a crash inside
+            # the loader (issue #367).
+            raise IndexCorruptionError(
+                f"{path}: meta does not describe an index " f"({type(e).__name__}: {e})"
+            ) from e
+
+    @classmethod
+    def _open_ram(cls, path: str) -> TQEIndex:
+        """Read every section into RAM, every CRC checked (see :meth:`open`)."""
         version, sections = read_container(path)
         if version not in _SUPPORTED:
             raise ValueError(
                 f"unsupported index format version {version}; "
                 f"supported: {_SUPPORTED}"
             )
-        meta = json.loads(sections["meta"].decode("utf-8"))
+        meta = load_meta(sections["meta"])
         arrays = meta["arrays"]
 
         def arr(name: str) -> np.ndarray:
@@ -424,6 +436,10 @@ class TQEIndex:
         idx._adc._cnorm = arr("cnorm").copy()
         idx._adc._vrnorm = arr("vrnorm").copy()
         n_rows = idx._adc.size
+        if int(meta.get("n_rows", n_rows)) != n_rows:
+            raise IndexCorruptionError(
+                f"meta n_rows is {meta['n_rows']} but the codes hold {n_rows} rows"
+            )
         if "ids_arange_start" in meta:
             # v3 implicit form: contiguous arange ids, nothing tombstoned.
             start = int(meta["ids_arange_start"])
@@ -452,7 +468,7 @@ class TQEIndex:
         ref = {r.name: r for r in refs}
         if version not in _SUPPORTED:
             raise ValueError(f"unsupported index format version {version}")
-        meta = json.loads(read_section(path, ref["meta"]).decode("utf-8"))
+        meta = load_meta(read_section(path, ref["meta"]))
         arrays = meta["arrays"]
 
         def small(name: str) -> np.ndarray:
@@ -494,6 +510,10 @@ class TQEIndex:
         idx._adc._cnorm = big("cnorm")
         idx._adc._vrnorm = big("vrnorm")
         n_rows = idx._adc.size
+        if int(meta.get("n_rows", n_rows)) != n_rows:
+            raise IndexCorruptionError(
+                f"meta n_rows is {meta['n_rows']} but the codes hold {n_rows} rows"
+            )
         if "ids_arange_start" in meta:
             start = int(meta["ids_arange_start"])
             idx._ids = np.arange(start, start + n_rows, dtype=np.int64)

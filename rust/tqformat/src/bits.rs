@@ -56,9 +56,11 @@ pub fn unpack_bits(packed: &[u8], n: usize, bits: u8) -> Result<Vec<u8>> {
 /// Unpack the byte-aligned rows of an index v3 `codes` section: `n_rows` rows of `cols` bytes, each holding
 /// `8 / slot_bits` codes LSB-first, of which the first `dim` per row are real.
 pub fn unpack_rows(packed: &[u8], n_rows: usize, cols: usize, dim: usize, slot_bits: u8) -> Result<Vec<u8>> {
+    let overflow = || Error::Meta(format!("codes shape {n_rows} x {cols} (dim {dim}) overflows"));
     if slot_bits >= 8 {
-        if packed.len() != n_rows * dim {
-            return Err(Error::Meta(format!("codes section has {} bytes, expected {}", packed.len(), n_rows * dim)));
+        let want = n_rows.checked_mul(dim).ok_or_else(overflow)?;
+        if packed.len() != want {
+            return Err(Error::Meta(format!("codes section has {} bytes, expected {want}", packed.len())));
         }
         return Ok(packed.to_vec());
     }
@@ -66,7 +68,9 @@ pub fn unpack_rows(packed: &[u8], n_rows: usize, cols: usize, dim: usize, slot_b
         return Err(Error::Meta(format!("slot_bits must be 1, 2 or 4 (or 8 or more), got {slot_bits}")));
     }
     let per = 8 / slot_bits as usize;
-    if cols * per < dim || packed.len() != n_rows * cols {
+    let slots = cols.checked_mul(per).ok_or_else(overflow)?;
+    let bytes = n_rows.checked_mul(cols).ok_or_else(overflow)?;
+    if slots < dim || packed.len() != bytes {
         return Err(Error::Meta(format!(
             "codes section of {} bytes does not hold {n_rows} rows of {dim}",
             packed.len()
@@ -127,6 +131,13 @@ mod tests {
         assert_eq!(unpack_bits(&[0x88, 0xC6, 0xFA], 8, 3).unwrap(), vec![0, 1, 2, 3, 4, 5, 6, 7]);
         // pack_bits([1, 2, 3, 0], 2) == bytes([0b00_11_10_01])
         assert_eq!(unpack_bits(&[0b0011_1001], 4, 2).unwrap(), vec![1, 2, 3, 0]);
+    }
+
+    #[test]
+    fn row_shapes_that_overflow_are_errors() {
+        assert!(unpack_rows(&[0u8; 4], usize::MAX, 2, 3, 4).is_err());
+        assert!(unpack_rows(&[0u8; 4], 2, usize::MAX, 3, 4).is_err());
+        assert!(unpack_rows(&[0u8; 4], usize::MAX, 1, usize::MAX, 8).is_err());
     }
 
     #[test]

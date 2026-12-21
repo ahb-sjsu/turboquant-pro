@@ -20,7 +20,7 @@ pub enum Json {
 
 impl Json {
     pub fn parse(text: &str) -> Result<Json> {
-        let mut p = Parser { s: text.as_bytes(), i: 0 };
+        let mut p = Parser { s: text.as_bytes(), i: 0, depth: 0 };
         p.ws();
         let v = p.value()?;
         p.ws();
@@ -96,7 +96,11 @@ impl Json {
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    depth: usize,
 }
+
+/// Nesting deeper than this is refused instead of recursing: index `meta` is a few levels deep.
+const MAX_DEPTH: usize = 64;
 
 impl Parser<'_> {
     fn err(&self, what: &str) -> Error {
@@ -121,8 +125,19 @@ impl Parser<'_> {
     fn value(&mut self) -> Result<Json> {
         match self.s.get(self.i).copied() {
             None => Err(self.err("unexpected end")),
-            Some(b'{') => self.object(),
-            Some(b'[') => self.array(),
+            Some(b'{' | b'[') if self.depth >= MAX_DEPTH => Err(self.err("nesting too deep")),
+            Some(b'{') => {
+                self.depth += 1;
+                let v = self.object();
+                self.depth -= 1;
+                v
+            }
+            Some(b'[') => {
+                self.depth += 1;
+                let v = self.array();
+                self.depth -= 1;
+                v
+            }
             Some(b'"') => Ok(Json::String(self.string()?)),
             Some(b't') if self.eat("true") => Ok(Json::Bool(true)),
             Some(b'f') if self.eat("false") => Ok(Json::Bool(false)),
@@ -288,6 +303,14 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::Json;
+
+    #[test]
+    fn deep_nesting_is_an_error_not_a_stack_overflow() {
+        let deep = "[".repeat(200_000) + &"]".repeat(200_000);
+        assert!(Json::parse(&deep).unwrap_err().to_string().contains("nesting too deep"));
+        let ok = "[".repeat(64) + &"]".repeat(64);
+        assert!(Json::parse(&ok).is_ok());
+    }
 
     #[test]
     fn what_python_json_dumps_writes() {

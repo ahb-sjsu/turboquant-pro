@@ -37,7 +37,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .index_file import IndexCorruptionError, read_container, write_container
+from .index_file import (
+    IndexCorruptionError,
+    load_meta,
+    read_container,
+    write_container,
+)
 from .packed_codes import pack_bits, packed_nbytes, unpack_bits
 
 __all__ = [
@@ -168,7 +173,7 @@ def read(path: str) -> tuple:
     version, sec = read_container(path, magic=MAGIC)
     if version != VERSION:
         raise IndexCorruptionError(f"TQPW version {version} is not supported")
-    meta = json.loads(sec["meta"].decode("utf-8"))
+    meta = load_meta(sec["meta"])
     if meta.get("format") != FORMAT or meta.get("group") != GROUP:
         raise IndexCorruptionError(f"meta declares {meta.get('format')!r}")
     out = []
