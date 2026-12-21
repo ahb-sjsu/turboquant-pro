@@ -24,10 +24,16 @@
 - **Crash-safe writes** (#369). Manifests, sidecars, HNSW and PCA files are written to a temporary file and
   renamed into place.
 - **HNSW** (#346). `sync()`/`append()` also rewrite saved nodes whose neighbour lists changed, so nodes added
-  after a reopen stay reachable after the next reopen. `M` must be at least 2.
+  after a reopen stay reachable after the next reopen. Files are `TQHNSW02`, which names the rotation and codebook;
+  `load` checks them and each node's code length (`TQHNSW01` still loads). Ids must be unique non-negative int32;
+  `M` must be at least 2.
 - **KV caches.** `TurboQuantKVCache.append` keeps every token of a multi-token block (#361). The Hugging Face
   cache reorders, selects and crops without re-quantizing (#358). The vLLM connector offers the scheduler no
-  tokens and skips paged-layout saves until it can read vLLM's paged cache (#360).
+  tokens and skips paged-layout saves until it can read vLLM's paged cache (#360). The KV identity profile is
+  `tqp-kv-identity/2`: it adds `model_dtype` and `weight_quant`, a `None` inside `rope` or `quant` counts as
+  unknown, a LoRA-enabled config leaves the adapter unknown, `prefix_block_hashes` takes `request_keys` (adapter,
+  cache salt, multimodal hashes), and the connector builds its profile from the vLLM config plus the facts stated
+  under `kv_connector_extra_config["identity"]`.
 - **README** (#373): the first command is `tqp replay embedding_glove_recall`, and CI runs it verbatim.
 - `turboquant-pro model` takes `--trust-remote-code`, as `tqp trace` does; it is off by default.
 - `tq_bulk_compress` (pgext) reads table and column names as SQL reads them, so quoted and schema-qualified

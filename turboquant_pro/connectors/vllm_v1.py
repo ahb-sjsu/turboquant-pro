@@ -735,16 +735,40 @@ class TurboQuantKVConnector(_Base):  # type: ignore[misc, valid-type]
         )
         if isinstance(extra, dict):
             cfg = dict(extra)
+        key_plugin = cfg.get("key_plugin", "per_channel")
+        value_plugin = cfg.get("value_plugin", "polar")
+        qcfg = cfg.get("quantizer_config", {})
         self.store = kwargs.get("store") or TurboQuantBlockStore(
-            key_plugin=cfg.get("key_plugin", "per_channel"),
-            value_plugin=cfg.get("value_plugin", "polar"),
-            quantizer_config=cfg.get("quantizer_config", {}),
+            key_plugin=key_plugin,
+            value_plugin=value_plugin,
+            quantizer_config=qcfg,
+            profile=self._profile(vllm_config, cfg, key_plugin, value_plugin, qcfg),
         )
         logger.info(
             "TurboQuantKVConnector initialised (role=%s, store=%s)",
             role,
             self.store.stats(),
         )
+
+    @staticmethod
+    def _profile(vllm_config, cfg, key_plugin, value_plugin, qcfg):
+        """The store's identity profile, from the vLLM config plus what the
+        deployer states under ``kv_connector_extra_config["identity"]`` (the
+        weight and tokenizer fingerprints, the attention backend: facts vLLM's
+        config does not hold). Fields left unknown keep the profile incomplete,
+        and an incomplete profile persists and imports nothing."""
+        if vllm_config is None:
+            return None
+        import dataclasses
+
+        from .identity import KVIdentityProfile
+
+        quant = {"key": key_plugin, "value": value_plugin, "config": qcfg}
+        profile = KVIdentityProfile.from_vllm_config(vllm_config, quant=quant)
+        stated = cfg.get("identity") or {}
+        if not isinstance(stated, dict):
+            raise TypeError("kv_connector_extra_config['identity'] must be a dict")
+        return dataclasses.replace(profile, **stated)
 
     # ---- scheduler-side protocol ----------------------------------------
     def get_num_new_matched_tokens(

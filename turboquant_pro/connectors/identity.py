@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -39,7 +39,9 @@ __all__ = [
     "prefix_block_hashes",
 ]
 
-_SCHEMA = "tqp-kv-identity/1"  # bump on any field addition/removal/renaming
+_SCHEMA = "tqp-kv-identity/2"  # bump on any field addition/removal/renaming
+# /2 (2026-12-21): model_dtype and weight_quant; None inside a dict field is
+# unknown too (issue #360).
 
 
 class IncompatibleProfile(Exception):
@@ -68,7 +70,9 @@ class KVIdentityProfile:
 
     Dict-valued fields (``rope``, ``quant``) are canonicalized recursively;
     put every parameter that changes bytes in there (scaling factors,
-    per-channel settings, outlier fractions, …).
+    per-channel settings, outlier fractions, …). A ``None`` inside them is
+    unknown as well (``rope.theta``); write an explicit ``"none"`` for a
+    feature that is known to be off.
     """
 
     # --- model state -----------------------------------------------------
@@ -78,6 +82,8 @@ class KVIdentityProfile:
     tokenizer_fingerprint: str | None = None
     architecture: str | None = None
     adapter_identity: str | None = None  # LoRA/adapter id+hash; "" = none
+    model_dtype: str | None = None  # activation/weight dtype the model runs in
+    weight_quant: str | None = None  # weight quantization method; "none" = none
     # --- positional / attention configuration ---------------------------
     rope: dict | None = None  # base, scaling type + factors, max pos
     attention_backend: str | None = None
@@ -100,7 +106,21 @@ class KVIdentityProfile:
     # ---------------------------------------------------------------- api
     @property
     def unknown_fields(self) -> tuple[str, ...]:
-        return tuple(k for k, v in asdict(self).items() if v is None and k != "schema")
+        """Unknown fields, nested ones dotted (``rope.theta``)."""
+
+        def walk(prefix: str, v: Any):
+            if v is None:
+                yield prefix
+            elif isinstance(v, dict):
+                for k2, v2 in v.items():
+                    yield from walk(f"{prefix}.{k2}", v2)
+
+        return tuple(
+            name
+            for k, v in asdict(self).items()
+            if k != "schema"
+            for name in walk(k, v)
+        )
 
     @property
     def is_complete(self) -> bool:
@@ -167,15 +187,30 @@ class KVIdentityProfile:
                     return v
             return None
 
+        def known_off(obj, name):
+            """The attribute's value, ``"none"`` if present but None, else None."""
+            if obj is None or not hasattr(obj, name):
+                return None
+            v = getattr(obj, name)
+            return "none" if v is None else v
+
         hf = g(model, "hf_config")
         rope = None
         if hf is not None:
+            params = g(hf, "rope_parameters")
+            theta = g(hf, "rope_theta")
+            if theta is None and isinstance(params, dict):
+                theta = params.get("rope_theta")
             rope = {
-                "theta": g(hf, "rope_theta"),
-                "scaling": g(hf, "rope_scaling"),
+                "theta": theta,
+                "scaling": known_off(hf, "rope_scaling"),
                 "max_position_embeddings": g(hf, "max_position_embeddings"),
             }
         sliding = g(hf, "sliding_window") if hf is not None else None
+        # With LoRA enabled, which adapter a request runs is per request and
+        # unknown here; "" would claim the base model (issue #360).
+        lora = getattr(vllm_config, "lora_config", None)
+        dtype = g(model, "dtype")
         return cls(
             model_repo=g(model, "model"),
             model_revision=g(model, "revision"),
@@ -184,7 +219,9 @@ class KVIdentityProfile:
             architecture=(
                 (g(hf, "architectures") or [None])[0] if hf is not None else None
             ),
-            adapter_identity="",  # base model; LoRA integration sets this
+            adapter_identity=None if lora is not None else "",
+            model_dtype=str(dtype) if dtype is not None else None,
+            weight_quant=known_off(model, "quantization"),
             rope=rope,
             attention_backend=None,  # worker-side runtime fact
             kv_layout_version=None,
@@ -211,10 +248,20 @@ def prefix_block_hashes(
     token_ids: Sequence[int],
     *,
     block_size: int = 16,
+    request_keys: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Chained per-block content hashes of a token prefix under a profile.
 
-    ``h_0 = H(profile.digest())``; ``h_i = H(h_{i-1} || tokens of block i)``.
+    ``h_0 = H(profile.digest() || request_keys)``;
+    ``h_i = H(h_{i-1} || tokens of block i)``.
+
+    ``request_keys`` holds the per-request facts that change the KV for the
+    same tokens: the LoRA adapter (id and hash), a cache salt, the content
+    hashes of multimodal inputs. They enter the seed, so they change every
+    block hash; for multimodal input this is stricter than vLLM (which mixes
+    a hash into the blocks that hold it) and costs only misses, never a wrong
+    reuse. ``None`` or empty means base model, no salt, text only.
+
     Two requests sharing a token prefix (same profile) share leading hashes —
     block-granular prefix matching, the vLLM prefix-cache shape — and any
     profile difference changes *every* hash. Only whole blocks are hashed:
@@ -230,7 +277,10 @@ def prefix_block_hashes(
         )
     ids = [int(t) for t in token_ids]
     out: list[str] = []
-    h = hashlib.sha256(profile.digest().encode()).hexdigest()
+    seed = profile.digest()
+    if request_keys:
+        seed += ":" + _canonical(dict(request_keys))
+    h = hashlib.sha256(seed.encode()).hexdigest()
     for s in range(0, len(ids) - len(ids) % block_size, block_size):
         block = ids[s : s + block_size]
         h = hashlib.sha256((h + ":" + _canonical(block)).encode()).hexdigest()

@@ -29,7 +29,9 @@ def _complete(**over) -> KVIdentityProfile:
         tokenizer_fingerprint="tf:1",
         architecture="LlamaForCausalLM",
         adapter_identity="",
-        rope={"theta": 10000.0, "scaling": None, "max_position_embeddings": 4096},
+        model_dtype="bfloat16",
+        weight_quant="none",
+        rope={"theta": 10000.0, "scaling": "none", "max_position_embeddings": 4096},
         attention_backend="flash",
         kv_layout_version="v1",
         sliding_window=0,
@@ -109,7 +111,13 @@ def test_from_vllm_config_leaves_unknowables_none():
         head_dim=32,
     )
     cfg = types.SimpleNamespace(
-        model_config=types.SimpleNamespace(model="org/m", revision="r1", hf_config=hf),
+        model_config=types.SimpleNamespace(
+            model="org/m",
+            revision="r1",
+            hf_config=hf,
+            dtype="torch.bfloat16",
+            quantization=None,
+        ),
         parallel_config=types.SimpleNamespace(
             tensor_parallel_size=1, pipeline_parallel_size=1
         ),
@@ -179,3 +187,86 @@ def test_corrupt_in_store_record_loads_as_miss():
         object.__setattr__(rec, "key_payload", b"garbage")
     assert store.load("req-1", "layer.0") is None  # miss, no exception
     assert store.load("req-1", "layer.1") is not None
+
+
+# Issue #360: nested unknowns, adapters, dtype and per-request keys.
+
+
+def test_an_unknown_inside_a_dict_field_is_unknown():
+    p = _complete(
+        rope={"theta": None, "scaling": "none", "max_position_embeddings": 4096}
+    )
+    assert p.unknown_fields == ("rope.theta",)
+    assert not p.is_complete and not p.compatible(p)
+
+
+def _vllm_cfg(**model_over):
+    hf = types.SimpleNamespace(
+        architectures=["LlamaForCausalLM"],
+        rope_theta=500000.0,
+        rope_scaling={"rope_type": "llama3", "factor": 8.0},
+        max_position_embeddings=8192,
+        num_hidden_layers=2,
+        num_attention_heads=8,
+        num_key_value_heads=4,
+        head_dim=32,
+    )
+    model = dict(model="org/m", revision="r1", hf_config=hf, dtype="torch.float16")
+    model.update(model_over)
+    return types.SimpleNamespace(
+        model_config=types.SimpleNamespace(**model),
+        parallel_config=types.SimpleNamespace(
+            tensor_parallel_size=1, pipeline_parallel_size=1
+        ),
+        cache_config=types.SimpleNamespace(cache_dtype="auto", block_size=16),
+    )
+
+
+def test_from_vllm_config_reads_dtype_quantization_and_rope():
+    p = KVIdentityProfile.from_vllm_config(_vllm_cfg(quantization="awq"))
+    assert p.model_dtype == "torch.float16" and p.weight_quant == "awq"
+    assert p.rope["scaling"] == {"rope_type": "llama3", "factor": 8.0}
+    assert p.sliding_window == 0 and p.adapter_identity == ""
+    # A config that does not say whether weights are quantized leaves it unknown.
+    assert KVIdentityProfile.from_vllm_config(_vllm_cfg()).weight_quant is None
+
+
+def test_lora_enabled_leaves_the_adapter_unknown():
+    cfg = _vllm_cfg(quantization=None)
+    cfg.lora_config = types.SimpleNamespace(max_loras=4)
+    p = KVIdentityProfile.from_vllm_config(cfg)
+    assert p.adapter_identity is None and "adapter_identity" in p.unknown_fields
+
+
+def test_request_keys_change_every_block_hash():
+    p = _complete()
+    toks = list(range(64))
+    base = prefix_block_hashes(p, toks)
+    assert prefix_block_hashes(p, toks, request_keys={}) == base
+    for keys in ({"lora": "a1:hash"}, {"cache_salt": "tenant-7"}, {"mm": ["img:1"]}):
+        other = prefix_block_hashes(p, toks, request_keys=keys)
+        assert len(other) == len(base) and not set(other) & set(base), keys
+    assert prefix_block_hashes(p, toks, request_keys={"mm": ["img:1"]}) == (
+        prefix_block_hashes(p, toks, request_keys={"mm": ["img:1"]})
+    )
+
+
+def test_connector_profile_takes_stated_facts():
+    from turboquant_pro.connectors.vllm_v1 import TurboQuantKVConnector
+
+    cfg = _vllm_cfg(quantization=None)
+    cfg.kv_transfer_config = types.SimpleNamespace(
+        kv_connector_extra_config={
+            "identity": {
+                "weight_fingerprint": "wf",
+                "tokenizer_fingerprint": "tf",
+                "attention_backend": "FLASH_ATTN",
+                "kv_layout_version": "v1",
+            }
+        }
+    )
+    profile = TurboQuantKVConnector(vllm_config=cfg, role="worker").store.profile
+    assert profile.is_complete, profile.unknown_fields
+    assert profile.quant["key"] == "per_channel"
+    bare = TurboQuantKVConnector(vllm_config=_vllm_cfg(), role="worker").store.profile
+    assert not bare.is_complete

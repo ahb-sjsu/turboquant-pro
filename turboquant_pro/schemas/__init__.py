@@ -149,7 +149,7 @@ KINDS: tuple[ArtifactKind, ...] = (
     _K("turboquant-pro/fabric-snapshot", "NATS fabric snapshot", "tqp fabric",
        "fabric_snapshot.schema.json"),
     # KV connector state
-    _K("tqp-kv-identity/1", "KV identity profile", "turboquant_pro.connectors"),
+    _K("tqp-kv-identity/2", "KV identity profile", "turboquant_pro.connectors"),
     _K("tqp-kv-store-state/2", "KV block store state", "turboquant_pro.connectors"),
     # outputs without a schema field
     _K("turboquant-pro/quality-monitor", "quality monitor metrics",

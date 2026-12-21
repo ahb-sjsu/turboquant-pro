@@ -57,7 +57,7 @@ byte-identical records:
 |---|---|---|
 | corruption checksum | fast bit-rot detection | CRC32C (per record or per block) |
 | content hash | dedup / content addressing | SHA-256 over §3 coverage |
-| semantic identity | "may I reuse this?" | the KV identity-profile digest (`tqp-kv-identity/1`) carried as metadata — equality REQUIRED for reuse; uncertain ⇒ miss |
+| semantic identity | "may I reuse this?" | the KV identity-profile digest (`tqp-kv-identity/2`) carried as metadata — equality REQUIRED for reuse; uncertain ⇒ miss |
 
 A reader MUST NOT treat a correct checksum as permission to reuse (identity
 is separate), and MUST NOT treat identity match as proof of integrity.

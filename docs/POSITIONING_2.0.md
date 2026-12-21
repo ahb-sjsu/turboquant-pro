@@ -20,7 +20,7 @@ raw review.
 Most KV offload schemes match prefixes by prompt-string or raw-token hashes;
 change TP rank, RoPE scaling, the attention backend, or a LoRA adapter and
 they silently return corrupted attention state or crash. tqp's
-`tqp-kv-identity/1` profile binds model repo/revision, weight + tokenizer
+`tqp-kv-identity/2` profile binds model repo/revision, weight + tokenizer
 fingerprints, adapters, RoPE, attention backend + KV layout, TP/PP, dtype,
 head geometry, block size, quantization discipline, and encoder version into
 one content address, with the invariant enforced structurally:

@@ -24,6 +24,8 @@ def _profile(**over) -> KVIdentityProfile:
         tokenizer_fingerprint="tf",
         architecture="X",
         adapter_identity="",
+        model_dtype="bfloat16",
+        weight_quant="none",
         rope={"theta": 1e4},
         attention_backend="flash",
         kv_layout_version="v1",
