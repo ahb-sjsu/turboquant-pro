@@ -62,7 +62,7 @@ jobs:
   # unit tests, which cover the packing, the rotation and the frozen on-disk
   # encoding (issue #165).
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # ships PostgreSQL 16; ubuntu-latest (26.04) does not
     env:
       PGRX_PG_CONFIG_PATH: /usr/lib/postgresql/16/bin/pg_config
     steps:
@@ -98,7 +98,7 @@ jobs:
   # every push.
   pgrx-test:
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # ships PostgreSQL 16; ubuntu-latest (26.04) does not
     steps:
       - uses: actions/checkout@v4
       - name: PostgreSQL headers for the pgrx bindings
