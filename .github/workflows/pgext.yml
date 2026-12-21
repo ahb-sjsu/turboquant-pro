@@ -71,7 +71,7 @@ jobs:
       - name: PostgreSQL headers for the pgrx bindings
         run: |
           sudo apt-get update
-          sudo apt-get install -y "postgresql-server-dev-${PG_MAJOR}" libclang-dev
+          sudo apt-get install -y "postgresql-${PG_MAJOR}" "postgresql-server-dev-${PG_MAJOR}" libclang-dev
           # Fail here with a clear message rather than deep inside a build
           # script, which is how the original breakage presented.
           test -x "$PGRX_PG_CONFIG_PATH" || { echo "no pg_config at $PGRX_PG_CONFIG_PATH"; exit 1; }
@@ -86,6 +86,11 @@ jobs:
 
       - name: Unit tests
         run: cargo test --no-default-features --features "pg${PG_MAJOR}"
+
+      # The SQL-facing functions against a real server: a throwaway cluster,
+      # the library loaded by absolute path, nothing installed system-wide.
+      - name: SQL tests
+        run: PG_BIN="/usr/lib/postgresql/${PG_MAJOR}/bin" PG_MAJOR="${PG_MAJOR}" bash tests/run_sql_tests.sh
 
   # `cargo pgrx test` starts a real PostgreSQL, so it needs the cargo-pgrx
   # binary and an initialised pgrx home. That is minutes of setup for coverage

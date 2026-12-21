@@ -145,11 +145,41 @@ fn tq_size_bytes(tqv: TqVector) -> i32 {
 
 // ─── Bulk compress utility ───────────────────────────────────────
 
+/// A table name as SQL would read it (optionally schema-qualified, quoted
+/// parts kept as written), re-quoted part by part by PostgreSQL itself.
+fn quoted_relation(name: &str) -> String {
+    Spi::get_one_with_args::<String>(
+        "SELECT string_agg(quote_ident(p), '.' ORDER BY n) \
+         FROM unnest(parse_ident($1)) WITH ORDINALITY AS t(p, n)",
+        vec![(PgBuiltInOids::TEXTOID.oid(), name.into_datum())],
+    )
+    .unwrap_or_else(|e| pgrx::error!("invalid table name {:?}: {}", name, e))
+    .unwrap_or_else(|| pgrx::error!("invalid table name {:?}", name))
+}
+
+/// A single column name as SQL would read it, re-quoted by PostgreSQL.
+fn quoted_column(name: &str) -> String {
+    Spi::get_one_with_args::<String>(
+        "SELECT CASE WHEN cardinality(a) = 1 THEN quote_ident(a[1]) END \
+         FROM parse_ident($1) AS a",
+        vec![(PgBuiltInOids::TEXTOID.oid(), name.into_datum())],
+    )
+    .unwrap_or_else(|e| pgrx::error!("invalid column name {:?}: {}", name, e))
+    .unwrap_or_else(|| pgrx::error!("column name must be one identifier: {:?}", name))
+}
+
 /// Bulk compress all embeddings from a source table into a target table.
 ///
 /// Reads vectors in batches, compresses with amortized rotation
 /// (one rotation matrix per batch, not per vector), and inserts
 /// into the target table.
+///
+/// Table and column names are read as SQL reads them (`public.chunks`,
+/// `"My Table"`) and quoted again before use; ids and vectors travel as
+/// query parameters, never as SQL text. The source table needs an `id`
+/// column, and the vector column must cast to `float4[]` (pgvector's
+/// `vector` does; so do `float4[]` and `float8[]`). Every vector must have
+/// the same dimension and no NULL elements.
 ///
 /// Returns the number of vectors compressed.
 ///
@@ -166,23 +196,29 @@ fn tq_bulk_compress(
     if bits != 2 && bits != 3 && bits != 4 {
         pgrx::error!("bits must be 2, 3, or 4");
     }
+    if batch_size < 1 {
+        pgrx::error!("batch_size must be at least 1");
+    }
 
     let bits_u8 = bits as u8;
     let batch = batch_size as usize;
+    let src = quoted_relation(source_table);
+    let tgt = quoted_relation(target_table);
+    let col = quoted_column(source_column);
 
     // Create target table
     Spi::run(&format!(
         "CREATE TABLE IF NOT EXISTS {} (id TEXT, tqv tqvector)",
-        target_table
+        tgt
     ))
     .unwrap_or_else(|e| pgrx::error!("Create table: {}", e));
 
     // Count
-    let total: i64 = Spi::get_one(&format!(
+    let total: i64 = Spi::get_one::<i64>(&format!(
         "SELECT COUNT(*)::int8 FROM {} WHERE {} IS NOT NULL",
-        source_table, source_column
+        src, col
     ))
-    .unwrap_or(Some(0))
+    .unwrap_or_else(|e| pgrx::error!("Count: {}", e))
     .unwrap_or(0);
 
     if total == 0 {
@@ -197,15 +233,18 @@ fn tq_bulk_compress(
         batch
     );
 
+    let insert = format!("INSERT INTO {} (id, tqv) VALUES ($1, $2)", tgt);
+    let tq_oid = PgOid::from(TqVector::type_oid());
+    let mut dim: Option<usize> = None;
     let mut count: i64 = 0;
     let mut offset: i64 = 0;
 
     while offset < total {
         // Read batch
         let sql = format!(
-            "SELECT id::text, {}::text FROM {} WHERE {} IS NOT NULL \
+            "SELECT id::text, {}::float4[] FROM {} WHERE {} IS NOT NULL \
              ORDER BY id LIMIT {} OFFSET {}",
-            source_column, source_table, source_column, batch, offset
+            col, src, col, batch, offset
         );
 
         let mut ids: Vec<String> = Vec::new();
@@ -216,19 +255,32 @@ fn tq_bulk_compress(
                 .select(&sql, None, None)
                 .unwrap_or_else(|e| pgrx::error!("Read: {}", e));
             for row in tbl {
-                let id: Option<String> = row.get::<String>(1).ok().flatten();
-                let emb_str: Option<String> = row.get::<String>(2).ok().flatten();
-                if let (Some(id), Some(emb_s)) = (id, emb_str) {
-                    // Parse pgvector text format: [0.1,0.2,...]
-                    let cleaned = emb_s.trim_matches(|c| c == '[' || c == ']');
-                    let emb: Vec<f32> = cleaned
-                        .split(',')
-                        .filter_map(|s| s.trim().parse::<f32>().ok())
-                        .collect();
-                    if !emb.is_empty() {
-                        ids.push(id);
-                        vecs.push(emb);
+                let id: Option<String> = row
+                    .get::<String>(1)
+                    .unwrap_or_else(|e| pgrx::error!("Read id: {}", e));
+                let arr: Option<Vec<Option<f32>>> = row
+                    .get::<Vec<Option<f32>>>(2)
+                    .unwrap_or_else(|e| pgrx::error!("Read {}: {}", col, e));
+                if let (Some(id), Some(arr)) = (id, arr) {
+                    let emb: Vec<f32> =
+                        arr.into_iter().collect::<Option<_>>().unwrap_or_else(|| {
+                            pgrx::error!("row id {:?}: {} has a NULL element", id, col)
+                        });
+                    if emb.is_empty() {
+                        continue;
                     }
+                    let want = *dim.get_or_insert(emb.len());
+                    if emb.len() != want || want > u16::MAX as usize {
+                        pgrx::error!(
+                            "row id {:?}: dimension {} (expected {}, at most {})",
+                            id,
+                            emb.len(),
+                            want,
+                            u16::MAX
+                        );
+                    }
+                    ids.push(id);
+                    vecs.push(emb);
                 }
             }
         });
@@ -240,16 +292,19 @@ fn tq_bulk_compress(
         // Batch compress (amortized rotation)
         let compressed = compress::compress_batch(&vecs, bits_u8, 42);
 
-        // Insert compressed vectors
+        // Insert the compressed vectors
         Spi::connect(|mut client| {
-            for (id, _tqv) in ids.iter().zip(compressed.iter()) {
-                // Serialize tqv to the text output format and insert
-                let insert = format!(
-                    "INSERT INTO {} (id, tqv) VALUES ('{}', \
-                     tq_compress((SELECT {}::float4[] FROM {} WHERE id::text = '{}'), {}))",
-                    target_table, id, source_column, source_table, id, bits
-                );
-                let _ = client.update(&insert, None, None);
+            for (id, tqv) in ids.iter().zip(compressed.into_iter()) {
+                client
+                    .update(
+                        &insert,
+                        None,
+                        Some(vec![
+                            (PgBuiltInOids::TEXTOID.oid(), id.as_str().into_datum()),
+                            (tq_oid, tqv.into_datum()),
+                        ]),
+                    )
+                    .unwrap_or_else(|e| pgrx::error!("Insert: {}", e));
             }
         });
 
