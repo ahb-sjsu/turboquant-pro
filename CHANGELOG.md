@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+### 2026-12-21: red-team fixes, first batch (tracking issue #384)
+- **One search contract** (#345, #351, #353). Every index refuses `k < 1`, a non-integer `k`, a negative
+  `rerank`, queries of the wrong width or with NaN/inf, and `rerank > 0` without `originals`. Results are
+  `(nq, k)`; missing slots are `-1` / `NaN`. `ADCIndex.search` with rerank takes `return_scores`; leaving it
+  unset keeps the old ids-only return and warns (`FutureWarning`): a later release returns `(ids, scores)`.
+  IVF rerank returns exact scores instead of `NaN`. Rerank reads only the candidate rows of `originals`.
+- **Index files** (#350, part of #367). Sections must not overlap, start inside the directory or run past the
+  end; a declared shape must fill its section. `TQEIndex.open(path, mmap=True, verify=True)` and the new
+  `tqp index verify PATH` check every section CRC.
+- **Shards** (#349). Each shard records its quantizer's fingerprint; finalizing or opening a manifest whose
+  shards differ is refused. Streaming shards keep the codebook. Shard paths must stay inside the directory.
+- **`TQEIndex.add`** (#352) refuses negative, fractional and repeated ids and non-finite rows; repeated small
+  adds no longer grow one chunk per call.
+- **Learned codebooks** (#347) carry a content name (`learned:<hash>`); a TQE1 record cannot store one and
+  `format.pack` says so.
+- **Compact bytea rows** (#348) carry no parameters. Decoding checks dim, bits, seed, rotation, codebook and
+  code length, so a compact row must be read with the writing quantizer's parameters:
+  `CompressedEmbedding.from_pgbytea(data, dim, bits, seed=..., rotation=..., codebook=...)`.
+  `to_pgbytea(self_describing=True)` writes a TQE1 record instead.
+- **Crash-safe writes** (#369). Manifests, sidecars, HNSW and PCA files are written to a temporary file and
+  renamed into place.
+- **HNSW** (#346). `sync()`/`append()` also rewrite saved nodes whose neighbour lists changed, so nodes added
+  after a reopen stay reachable after the next reopen. `M` must be at least 2.
+- **KV caches.** `TurboQuantKVCache.append` keeps every token of a multi-token block (#361). The Hugging Face
+  cache reorders, selects and crops without re-quantizing (#358). The vLLM connector offers the scheduler no
+  tokens and skips paged-layout saves until it can read vLLM's paged cache (#360).
+- **README** (#373): the first command is `tqp replay embedding_glove_recall`, and CI runs it verbatim.
+- `turboquant-pro model` takes `--trust-remote-code`, as `tqp trace` does; it is off by default.
+- `tq_bulk_compress` (pgext) reads table and column names as SQL reads them, so quoted and schema-qualified
+  names work, inserts the vectors it compressed, and stops on the first error. New SQL tests run in the
+  extension's CI.
+
 ### 2026-11-28: `tqp plan leakage` reads its verdict against a noise floor
 - The holder is estimated from a sample, and an estimated holder always shows a little information. The first
   version applied the exact-model threshold (1e-6 bits) anyway, and called a holder whose rows had been shuffled
