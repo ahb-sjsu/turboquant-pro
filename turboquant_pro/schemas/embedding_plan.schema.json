@@ -67,13 +67,18 @@
         "recall@10",
         "bytes_per_vector"
       ],
-      "type": "object"
+      "type": "object",
+      "patternProperties": {
+        "^recall@[0-9]+$": {
+          "$ref": "#/$defs/finiteOrNull"
+        }
+      }
     }
   },
   "$id": "https://raw.githubusercontent.com/ahb-sjsu/turboquant-pro/master/turboquant_pro/schemas/embedding_plan.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "The record emitted by `tqp plan embeddings` (turboquant_pro.cli._cmd_plan_embeddings). It states the chosen compression recipe for an embedding matrix under a byte-per-vector budget, the rank-certificate preview used as the acceptance signal (a distribution-free floor, NOT reconstruction cosine), the full candidate frontier, and any risk flags. `passed` is false when the budget cannot be met (the smallest recipe is still shown) or the certificate preview is vacuous. `certificate_preview` carries an `error` string instead of floors when the preview itself raised. schema_version 1.",
+  "description": "The record emitted by `tqp plan embeddings` (turboquant_pro.cli._cmd_plan_embeddings). It states the chosen compression recipe for an embedding matrix under a byte-per-vector budget, the rank-certificate preview used as the acceptance signal (a distribution-free floor, NOT reconstruction cosine), the full candidate frontier, and any risk flags. `passed` is false when the recommended recipe misses the target (`met_target`), the budget cannot be met (the smallest recipe is still shown), or the certificate preview is vacuous or failed. `certificate_preview` carries an `error` string instead of floors when the preview itself raised. schema_version 1.",
   "properties": {
     "invocation": {
       "description": "How this artifact was produced (every tqp JSON document carries it); identical to invocation.schema.json.",
@@ -243,7 +248,7 @@
       "type": "string"
     },
     "passed": {
-      "description": "False when the budget cannot be met or the certificate preview is vacuous.",
+      "description": "False when the recommended recipe misses the target, the budget cannot be met, or the certificate preview is vacuous or failed.",
       "type": "boolean"
     },
     "recommended": {
@@ -272,6 +277,39 @@
     "tool_version": {
       "description": "turboquant-pro package version that produced the plan.",
       "type": "string"
+    },
+    "met_target": {
+      "description": "Whether the recommended recipe meets the declared target (within the byte budget when one is given). Absent in plans written before it was recorded.",
+      "type": "boolean"
+    },
+    "eval_rows": {
+      "description": "Rows the recipes were measured on, held out of the PCA fit unless fit_overlaps_eval.",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "fit_overlaps_eval": {
+      "description": "True when the input had too few rows to hold the evaluation rows out of the PCA fit; quality then reads optimistic.",
+      "type": "boolean"
+    },
+    "skipped": {
+      "description": "Candidate PCA dimensions the input could not fit, each with the reason.",
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "pca_dim": {
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pca_dim",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "type": "array"
     }
   },
   "required": [

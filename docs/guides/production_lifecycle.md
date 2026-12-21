@@ -69,9 +69,14 @@ if policy.evaluate_index_drift(report).conservative:
     ...
 ```
 
-`drift` compares the variance the stored basis retains on new data to what it
-retained at fit time (plus a mean shift); a large drop means the basis is stale and
-recall will silently erode. Catch it before your users do. See
+`drift` measures recall@10 of the index's quantizer on a sample of the new data
+and on the data the index was built from (its stored originals, or a probe stored
+at build time when it keeps none). `stale` is True when recall falls by more than
+`max_recall_drop` (0.05) beyond two standard errors, False when it clearly does not,
+and `None` when the batch is too small to tell; `None` counts as stale for the
+policy, and `tqp index drift` exits 1 on it. Pass about 1,000 recent vectors.
+Retained variance and mean shift are reported as diagnostics only: with the default
+full-dimension basis, retained variance is 1.0 whatever the data. See
 [certification](certification.md) for the guarantee behind `certify`, and the
 [operator-aware guide](operator_aware_quantization.md) for why acceptance is recall /
 a rank certificate, never reconstruction cosine.

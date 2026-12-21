@@ -65,10 +65,46 @@ def encode_request(
     return struct.pack("<I", len(header)) + header + qbuf.getvalue()
 
 
+#: Bounds on what a request off the wire may ask of a server (issue #371).
+MAX_HEADER_BYTES = 64 << 10
+MAX_QUERY_BYTES = 256 << 20
+MAX_K = 10_000
+MAX_RERANK = 1_000
+MAX_NPROBE = 1 << 20
+MAX_WORKERS = 256
+MAX_RESPONSE_BYTES = 1 << 30
+
+
+def _bounded_int(h: dict, key: str, lo: int, hi: int, default=None):
+    v = h.get(key, default)
+    if v is None and default is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+        raise ValueError(f"request {key} must be an integer in [{lo}, {hi}], got {v!r}")
+    return v
+
+
 def decode_request(blob: bytes):
+    """Parse a request, refusing an oversized header, an oversized or
+    mis-sized query array, and parameters outside the server's bounds."""
+    from ._wire import load_npy
+
+    if len(blob) < 4:
+        raise ValueError("request too short")
     hlen = struct.unpack("<I", blob[:4])[0]
+    if hlen > MAX_HEADER_BYTES or 4 + hlen > len(blob):
+        raise ValueError(f"request header length {hlen} is out of bounds")
     header = json.loads(blob[4 : 4 + hlen])
-    queries = np.load(io.BytesIO(blob[4 + hlen :]))
+    if not isinstance(header, dict):
+        raise ValueError("request header must be a JSON object")
+    header["k"] = _bounded_int(header, "k", 1, MAX_K, default=-1)
+    header["rerank"] = _bounded_int(header, "rerank", 0, MAX_RERANK, default=0)
+    header["nprobe"] = _bounded_int(header, "nprobe", 1, MAX_NPROBE)
+    header["workers"] = _bounded_int(header, "workers", 1, MAX_WORKERS, default=1)
+    rs = header.get("radius_scale", 0.5)
+    if isinstance(rs, bool) or not isinstance(rs, (int, float)) or not 0 < rs <= 1e3:
+        raise ValueError(f"request radius_scale must be in (0, 1000], got {rs!r}")
+    queries = load_npy(blob[4 + hlen :], max_bytes=MAX_QUERY_BYTES)
     return header, queries
 
 
@@ -79,8 +115,11 @@ def encode_response(ids: np.ndarray, scores: np.ndarray) -> bytes:
 
 
 def decode_response(blob: bytes):
-    z = np.load(io.BytesIO(blob))
-    return z["ids"], z["scores"]
+    from ._wire import check_npz
+
+    with np.load(io.BytesIO(blob), allow_pickle=False) as z:
+        check_npz(z, max_bytes=MAX_RESPONSE_BYTES)
+        return z["ids"], z["scores"]
 
 
 def serve(index: ShardedIndex, request_bytes: bytes) -> bytes:

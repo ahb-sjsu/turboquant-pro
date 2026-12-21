@@ -306,21 +306,24 @@ class TQPRuntimePolicy:
     # -- index drift -----------------------------------------------------
     def evaluate_index_drift(self, drift_report) -> RuntimeDecision:
         """``drift_report`` is a :class:`~turboquant_pro.DriftReport` (or any
-        object with ``.stale`` / ``.retained_var_drop``). A stale PCA basis →
-        refit the basis or migrate the index."""
-        stale = bool(drift_report.stale)
-        drop = float(getattr(drift_report, "retained_var_drop", float("nan")))
+        object with ``.stale``). Stale (probe recall fell) → refit the basis or
+        migrate the index. ``stale is None`` (the probe could not decide) is
+        treated the same way: undetermined is not fresh."""
+        raw = drift_report.stale
+        stale = True if raw is None else bool(raw)
+        drop = getattr(drift_report, "recall_drop", None)
+        drop = float("nan") if drop is None else float(drop)
+        why = getattr(drift_report, "reason", "") or ""
+        state = "undetermined" if raw is None else ("stale" if stale else "fresh")
         return RuntimeDecision(
             situation="index_drift",
             action=REFIT_OR_MIGRATE if stale else PROCEED,
             conservative=stale,
-            reason=(
-                f"PCA basis {'stale' if stale else 'fresh'}: retained-variance "
-                f"drop {drop:.4g} vs floor {self.basis_drift_floor:.4g}"
-            ),
+            reason=f"index {state}: {why}" if why else f"index {state}",
             measured={
-                "stale": stale,
-                "retained_var_drop": None if not np.isfinite(drop) else drop,
+                "stale": raw,
+                "recall_drop": None if not np.isfinite(drop) else drop,
+                "retained_var_drop": getattr(drift_report, "retained_var_drop", None),
             },
         )
 

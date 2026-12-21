@@ -15,6 +15,7 @@ since ``corpus[-1]`` is silently the last row.
 from __future__ import annotations
 
 import numbers
+import re
 
 import numpy as np
 
@@ -73,3 +74,33 @@ def pad_results(ids: np.ndarray, scores: np.ndarray, k: int):
     out_ids[empty] = -1
     out_sc[empty] = np.nan
     return out_ids, out_sc
+
+
+_SQL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*)?")
+_SQL_TYPE = re.compile(
+    r"[A-Za-z][A-Za-z0-9_ ]*(\(\s*\d+\s*(,\s*\d+\s*)?\))?(\[\])?", re.ASCII
+)
+
+
+def sql_name(name: str, what: str = "table name") -> str:
+    """``name`` if it is a plain SQL identifier, optionally schema-qualified.
+
+    Table and view names are written into SQL text (a driver cannot bind an
+    identifier), so anything else is refused rather than quoted: quoting
+    would change how an existing name resolves (``Chunks`` folds to
+    ``chunks`` unquoted).
+    """
+    if not isinstance(name, str) or not _SQL_NAME.fullmatch(name):
+        raise ValueError(
+            f"{what} must be a plain SQL identifier (letters, digits, _ and $, "
+            f"optionally schema.name), got {name!r}"
+        )
+    return name
+
+
+def sql_type(name: str) -> str:
+    """``name`` if it reads as a SQL column type (``BIGINT``, ``VARCHAR(64)``,
+    ``double precision``, ``TEXT[]``); anything else is refused."""
+    if not isinstance(name, str) or not _SQL_TYPE.fullmatch(name.strip()):
+        raise ValueError(f"not a SQL column type: {name!r}")
+    return name.strip()

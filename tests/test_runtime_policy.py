@@ -171,13 +171,18 @@ def test_a2_tangential_proceeds():
 
 def test_index_drift_stale_refits():
     p = TQPRuntimePolicy()
-    corpus = RNG.standard_normal((800, 48)).astype(np.float32)
-    idx = TQEIndex.create(corpus, output_dim=24, bits=4)
-    shifted = (RNG.standard_normal((200, 48)) * 3.0 + 5.0).astype(np.float32)
+    basis = RNG.standard_normal((16, 48))
+    corpus = (RNG.standard_normal((3000, 16)) @ basis).astype(np.float32)
+    idx = TQEIndex.create(corpus[:2000], output_dim=24, bits=4)
+    shifted = (RNG.standard_normal((1000, 48)) * 3.0 + 5.0).astype(np.float32)
     d = p.evaluate_index_drift(idx.drift(shifted))
     assert d.conservative and d.action == REFIT_OR_MIGRATE
-    d2 = p.evaluate_index_drift(idx.drift(corpus[:200]))
-    assert not d2.conservative and d2.action == PROCEED
+    r2 = idx.drift(corpus[2000:])
+    d2 = p.evaluate_index_drift(r2)
+    assert not d2.conservative and d2.action == PROCEED, r2.reason
+    # Undetermined (a batch too small to tell) is not fresh.
+    d3 = p.evaluate_index_drift(idx.drift(corpus[2000:2020]))
+    assert d3.conservative and d3.action == REFIT_OR_MIGRATE
 
 
 # --------------------------------------------------------------------------- #

@@ -70,6 +70,20 @@ codebook or code length differs from its own (issue #348).
   [f32 norm][codes]`. The codec on each side is built with the same seed,
   rotation and codebook.
 
+### `tqvector` (the PostgreSQL extension): not TQE1
+
+The `pgext` extension's `tqvector` type has its own storage and is **not**
+interchangeable with TQE1 records or with `TurboQuantPGVector`'s bytea rows. A
+value is the serde encoding of `TqVector` (`pgext/src/types.rs`: `dim: u16`,
+`bits: u8`, `norm: f32`, `data` (codes), `seed: u32`, `format_version: u8`),
+which pgrx stores as CBOR. Rows written before `seed` and `format_version`
+existed decode with seed 42 and version 0. The rotation comes from a 32-bit LCG
+(`x <- 1664525 x + 1013904223`) through Box-Muller: a dense rotation by modified
+Gram-Schmidt up to 512 dimensions, seeded sign flips above
+(`pgext/src/compress.rs`, which is the definition). `dim` is 1 to 65,535;
+`tq_compress` refuses anything else (issue #370). To move vectors between the
+extension and the Python library, decompress and compress again.
+
 ### TQHNSW: the compressed HNSW graph file
 
 `CompressedHNSW.save` writes `TQHNSW02`: a fixed header (`M`, `ef_construction`,

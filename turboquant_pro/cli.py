@@ -1009,16 +1009,16 @@ def _preview_certificate(emb, config: dict, seed: int):
     import numpy as np
 
     from turboquant_pro import certificate_from_embeddings
-    from turboquant_pro.pca import PCAMatryoshka
+    from turboquant_pro.auto_compress import fit_pca, split_eval_fit
     from turboquant_pro.pgvector import TurboQuantPGVector
 
     dim = emb.shape[1]
     pca_dim = config.get("pca_dim")
     bits = config.get("bits")
-    sample = emb[: min(600, len(emb))]
+    eval_idx, fit_idx, _ = split_eval_fit(len(emb), 600, np.random.default_rng(seed))
+    sample = emb[eval_idx]
     if pca_dim is not None and pca_dim < dim:
-        pca = PCAMatryoshka(input_dim=dim, output_dim=pca_dim)
-        pca.fit(emb[:1000])
+        pca = fit_pca(emb[fit_idx], pca_dim)
         if config.get("weighted"):
             pipe = pca.with_weighted_quantizer(
                 avg_bits=config.get("avg_bits", 3.0), seed=seed
@@ -1070,6 +1070,7 @@ def _cmd_plan_embeddings(args: argparse.Namespace) -> int:
     import numpy as np
 
     from turboquant_pro import __version__, auto_compress
+    from turboquant_pro.auto_compress import select_candidate
 
     try:
         emb = np.asarray(np.load(args.embeddings))
@@ -1086,13 +1087,17 @@ def _cmd_plan_embeddings(args: argparse.Namespace) -> int:
         return 2
     dim = emb.shape[1]
 
-    result = auto_compress(
-        emb,
-        target=args.target,
-        sample_size=args.sample,
-        seed=args.seed,
-        verbose=False,
-    )
+    try:
+        result = auto_compress(
+            emb,
+            target=args.target,
+            sample_size=args.sample,
+            seed=args.seed,
+            verbose=False,
+        )
+    except ValueError as e:
+        print(f"plan embeddings: {e}", file=sys.stderr)
+        return 2
 
     def _bpv(ratio: float) -> float:
         return round((dim * 4.0) / ratio, 2) if ratio else float("inf")
@@ -1101,18 +1106,34 @@ def _cmd_plan_embeddings(args: argparse.Namespace) -> int:
     recommended = {**result.config, "bytes_per_vector": _bpv(result.ratio)}
 
     risk_flags: list[str] = []
+    met_target = result.met_target
     passed = True
     budget = args.max_bytes_per_vector
     if budget is not None:
         eligible = [c for c in frontier if c["bytes_per_vector"] <= budget]
         if eligible:
-            recommended = max(eligible, key=lambda c: c["mean_cosine"])
+            # Selected on the declared target's metric, never on cosine (#356).
+            recommended, met_target = select_candidate(eligible, args.target)
         else:
             risk_flags.append(
                 f"no recipe fits {budget} bytes/vector; showing the smallest"
             )
             recommended = min(frontier, key=lambda c: c["bytes_per_vector"])
             passed = False
+    if not met_target:
+        risk_flags.append(
+            f"no recipe meets the target {args.target!r}"
+            + (" within the byte budget" if budget is not None else "")
+            + "; the recommendation is the best found, not an accepted recipe"
+        )
+        passed = False
+    for sk in result.skipped:
+        risk_flags.append(f"PCA-{sk['pca_dim']} not tried: {sk['reason']}")
+    if result.fit_overlaps_eval:
+        risk_flags.append(
+            f"only {emb.shape[0]} rows: PCA was fitted on the evaluation rows, so "
+            "measured quality is optimistic"
+        )
 
     if len(frontier) < 2:
         risk_flags.append("thin Pareto frontier — few viable recipes at this target")
@@ -1135,7 +1156,10 @@ def _cmd_plan_embeddings(args: argparse.Namespace) -> int:
             )
             passed = False
     except Exception as e:  # noqa: BLE001 - preview must never crash the plan
+        # ...but a preview that could not run is not a pass (fail closed).
         preview = {"error": f"{type(e).__name__}: {e}"}
+        risk_flags.append("rank certificate preview failed; the plan is not accepted")
+        passed = False
 
     doc = {
         "schema": "turboquant-pro/embedding-plan",
@@ -1155,12 +1179,19 @@ def _cmd_plan_embeddings(args: argparse.Namespace) -> int:
         "certificate_preview": preview,
         "alternatives": frontier,
         "risk_flags": risk_flags,
+        "met_target": bool(met_target),
+        "eval_rows": int(len(result.compressed)),
+        "fit_overlaps_eval": bool(result.fit_overlaps_eval),
+        "skipped": list(result.skipped),
         "note": (
-            "auto_compress ranks the frontier on the target metric — a measured "
-            "recall@k when the target is a recall target, else cosine/ratio. The "
-            "plan's acceptance signal is the distribution-free rank-certificate "
-            "preview; reconstruction cosine is reported only as a labelled "
-            "diagnostic. Validate the final build with `tqp certify`."
+            "Recipes are measured on rows held out of the PCA fit and selected on "
+            "the target's own metric: a measured recall@k for a recall target, "
+            "recall@10 for a ratio target (cosine only when the target names "
+            "it). The plan passes only when the recommended recipe meets the "
+            "target, fits the budget, and the distribution-free rank-certificate "
+            "preview ran and is not vacuous; reconstruction cosine is reported "
+            "only as a labelled diagnostic. Validate the final build with "
+            "`tqp certify`."
         ),
         "reproduction": (
             "compress with the recommended recipe, then: "
@@ -2483,7 +2514,10 @@ def _add_plan_parser(sub: argparse._SubParsersAction) -> None:
         help="byte-budget constraint on the recommended recipe",
     )
     pe.add_argument(
-        "--sample", type=int, default=100, help="quality-eval subsample (default 100)"
+        "--sample",
+        type=int,
+        default=1000,
+        help="rows held out of the PCA fit to measure quality on (default 1000)",
     )
     pe.add_argument(
         "--seed", type=int, default=42, help="determinism seed (default 42)"
@@ -3732,7 +3766,15 @@ def _cmd_replay(args: argparse.Namespace) -> int:
 
 def _add_replay_parser(sub: argparse._SubParsersAction) -> None:
     # replay — execute claim reproductions from claims.yaml
-    rp = sub.add_parser("replay", help="execute claim reproductions from claims.yaml")
+    rp = sub.add_parser(
+        "replay",
+        help="execute claim reproductions from claims.yaml",
+        description=(
+            "Run each claim's reproduction command from a claims file. The "
+            "commands run through the shell with your privileges: replaying a "
+            "claims file you did not write runs its author's code. Read it first."
+        ),
+    )
     rp.add_argument("target", nargs="?", default=None, help="claim id, or 'all'")
     rp.add_argument(
         "--claims", default="claims.yaml", help="claims file (default claims.yaml)"
@@ -3968,22 +4010,26 @@ def _cmd_index_drift(args: argparse.Namespace) -> int:
 
     idx = TQEIndex.open(args.index)
     emb = np.asarray(np.load(args.embeddings))
-    report = idx.drift(emb, var_drop_threshold=args.threshold)
+    report = idx.drift(
+        emb, var_drop_threshold=args.threshold, max_recall_drop=args.max_recall_drop
+    )
     doc = {
         "schema": "turboquant-pro/index-drift",
         "schema_version": 1,
         "index": args.index,
         "drift": report.as_dict(),
     }
+    verdict = {True: "STALE", False: "fresh", None: "UNDETERMINED"}[report.stale]
     summary = (
-        f"drift: retained var {report.retained_var_fit:.3f} (fit) -> "
-        f"{report.retained_var_new:.3f} (new), drop {report.retained_var_drop:.3f}, "
-        f"mean-shift {report.mean_shift:.3f}, stale={report.stale}"
+        f"drift: {verdict}: {report.reason}\n"
+        f"  [diagnostic] retained var {report.retained_var_fit:.3f} (fit) -> "
+        f"{report.retained_var_new:.3f} (new), mean-shift {report.mean_shift:.3f}"
     )
     ok = _emit_doc(doc, args.out, args.format, summary)
     if not ok:
         return 2
-    return 1 if report.stale else 0
+    # Undetermined is not "fresh": exit 1 so a pipeline does not proceed on it.
+    return 0 if report.stale is False else 1
 
 
 def _cmd_index_info(args: argparse.Namespace) -> int:
@@ -4125,10 +4171,17 @@ def _add_index_parser(sub: argparse._SubParsersAction) -> None:
         "--embeddings", required=True, help=".npy of new-distribution vectors"
     )
     idr.add_argument(
+        "--max-recall-drop",
+        type=float,
+        default=0.05,
+        help="stale if probe recall@10 falls by more than this (default 0.05)",
+    )
+    idr.add_argument(
         "--threshold",
         type=float,
         default=0.05,
-        help="stale if retained-variance drop exceeds this (default 0.05)",
+        help="retained-variance drop reported as a diagnostic (default 0.05); "
+        "it no longer decides staleness",
     )
     idr.add_argument("--out", help="write drift.json here")
     idr.add_argument("--format", choices=["json", "text"], default="json")

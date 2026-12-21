@@ -48,6 +48,35 @@
   names work, inserts the vectors it compressed, and stops on the first error. New SQL tests run in the
   extension's CI.
 
+### 2026-12-21: red-team fixes, second batch (tracking issue #384)
+
+- **`tqp index drift` decides on recall** (#354). `stale` was a retained-variance drop, which is identically
+  zero on the default full-dimension index. Drift now measures recall@10 of the index's quantizer on a sample
+  of the new batch against the same probe on the build data (stored originals, or a 300-row probe that new
+  indexes store in `meta.drift_probe`). `stale` is True or False only when the drop clears the 0.05 allowance
+  by two standard errors, else `None` with a reason; `None` exits 1 and counts as stale for
+  `TQPRuntimePolicy`. New option `--max-recall-drop`; `--threshold` (variance) is now a diagnostic.
+- **`auto_compress` at 1536 and 3072 dimensions** (#355). PCA was fitted on 1,000 rows whatever the
+  dimension, which raised for any candidate above 1,000 components. Quality is now measured on
+  `sample_size` rows (default 1,000, was 100) held out of the fit; PCA is fitted once per dimension on
+  `max(1000, 2 * pca_dim)` of the other rows, and a dimension the corpus cannot fit is listed in `skipped`.
+  Recall uses a fifth of the sample as queries. `autotune`'s PostgreSQL sweep also fits on rows it does not
+  evaluate. The sweep is batched.
+- **The planner selects on the declared target** (#356). `auto_compress` defaults to `recall@10 >= 0.90`;
+  a ratio target is traded against recall@10; a cosine target still works, with a warning.
+  `AutoCompressResult` gains `met_target`, `target`, `skipped`, `fit_overlaps_eval`. `tqp plan embeddings`
+  chooses under a byte budget by the target's metric (it chose by cosine), reports `met_target`, fails
+  (exit 1) when the recipe misses the target, and fails closed when the certificate preview raises.
+- **SQL names and sizes** (#370). Table names and the id type reach SQL text in `TurboQuantPGVector` and
+  the DuckDB helpers only if they read as plain identifiers and a column type. `tq_compress` refuses
+  0 or more than 65,535 dimensions (they were truncated to u16). FORMATS.md documents the extension's
+  `tqvector` storage, which is not TQE1.
+- **Wire bounds** (#371). `distributed.serve` refuses requests whose `k`, `rerank`, `nprobe`, `workers` or
+  `radius_scale` are out of bounds, and query arrays whose `.npy` header declares more than is allowed or
+  present, before allocating; vLLM KV blobs are size-checked from each member's header before anything is
+  decompressed. `run_autotune` raises instead of calling `sys.exit` and checks its table and column names.
+  `tqp replay --help` says it runs the claims file's commands.
+
 ### 2026-11-28: `tqp plan leakage` reads its verdict against a noise floor
 - The holder is estimated from a sample, and an estimated holder always shows a little information. The first
   version applied the exact-model threshold (1e-6 bits) anyway, and called a holder whose rows had been shuffled

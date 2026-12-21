@@ -46,6 +46,15 @@ fn tq_compress(embedding: Vec<f32>, bits: default!(i32, 3)) -> TqVector {
     if bits != 2 && bits != 3 && bits != 4 {
         pgrx::error!("bits must be 2, 3, or 4");
     }
+    // tqvector stores the dimension as u16; a longer array used to be stored
+    // with its length truncated (65,537 read back as 1).
+    if embedding.is_empty() || embedding.len() > u16::MAX as usize {
+        pgrx::error!(
+            "tq_compress takes 1 to {} dimensions, got {}",
+            u16::MAX,
+            embedding.len()
+        );
+    }
     compress::compress(&embedding, bits as u8, 42)
 }
 

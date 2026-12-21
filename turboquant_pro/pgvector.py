@@ -55,6 +55,7 @@ from typing import Any
 
 import numpy as np
 
+from . import _args
 from .codebooks import LEGACY, check_codebook
 from .codebooks import codebook as _codebook_table
 from .frozen_rng import default_rng as _frozen_rng
@@ -742,6 +743,8 @@ class TurboQuantPGVector:
             table_name: Name of the table to create.
             id_type: SQL type for the id column.
         """
+        table_name = _args.sql_name(table_name)
+        id_type = _args.sql_type(id_type)
         sql = f"""
         CREATE TABLE IF NOT EXISTS {table_name} (
             id {id_type} PRIMARY KEY,
@@ -775,6 +778,7 @@ class TurboQuantPGVector:
         Returns:
             Number of rows inserted.
         """
+        table_name = _args.sql_name(table_name)
         embeddings = np.asarray(embeddings, dtype=np.float32)
         n = len(embeddings)
         inserted = 0
@@ -840,6 +844,7 @@ class TurboQuantPGVector:
         Returns:
             List of (id, similarity_score) tuples, sorted descending.
         """
+        table_name = _args.sql_name(table_name)
         query = np.asarray(query, dtype=np.float32).ravel()
 
         limit_clause = f" LIMIT {fetch_limit}" if fetch_limit > 0 else ""
@@ -912,6 +917,7 @@ class TurboQuantPGVector:
         identically. Requires an empty/id-disjoint target (COPY cannot
         upsert); use :meth:`insert_compressed` for incremental updates.
         """
+        table_name = _args.sql_name(table_name)
         import io
 
         embeddings = np.asarray(embeddings, dtype=np.float32)
@@ -954,6 +960,7 @@ class TurboQuantPGVector:
         (k, operating point) — so a guarantee can never silently go stale:
         a new fingerprint is a new key, and lookups for it simply miss.
         """
+        table_name = _args.sql_name(table_name)
         cal = table_name + self._CALIB_SUFFIX
         sql = f"""
         CREATE TABLE IF NOT EXISTS {cal} (
@@ -1001,6 +1008,7 @@ class TurboQuantPGVector:
         (e.g. the ``tqp query`` ANALYZE machinery) against the NAMED ground
         truth; this method records, it never invents.
         """
+        table_name = _args.sql_name(table_name)
         import datetime
         import json as _json
 
@@ -1061,6 +1069,7 @@ class TurboQuantPGVector:
         stale index silently yields *no rows* — and this method then raises
         rather than guessing. An infeasible target names the best achievable.
         """
+        table_name = _args.sql_name(table_name)
         import json as _json
 
         cal = table_name + self._CALIB_SUFFIX
@@ -1125,6 +1134,7 @@ class TurboQuantPGVector:
         domain candidate pool before the final top-k cut, matching how the
         calibration was measured.
         """
+        table_name = _args.sql_name(table_name)
         plan = self.plan_operating_point(
             conn,
             table_name,

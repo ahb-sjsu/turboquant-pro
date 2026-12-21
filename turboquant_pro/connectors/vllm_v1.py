@@ -142,8 +142,9 @@ def _rec_from_blob(blob: bytes, max_bytes: int = 1 << 30) -> _BlockRecord:
 
     Refuses: unknown codec versions (enumerate, don't decode — an old reader
     facing a future generation must refuse, not guess), blobs over
-    ``max_bytes``, arrays whose decompressed size exceeds ``max_bytes``
-    (bomb resistance), and dtypes outside the numeric whitelist
+    ``max_bytes``, arrays whose declared size exceeds ``max_bytes`` (read
+    from each member's header before any is decompressed: bomb resistance),
+    and dtypes outside the numeric whitelist
     (``allow_pickle=False`` already refuses object arrays; the whitelist
     closes the rest).
     """
@@ -163,7 +164,11 @@ def _rec_from_blob(blob: bytes, max_bytes: int = 1 << 30) -> _BlockRecord:
         "float64",
         "bool",
     }
+    from .._wire import check_npz
+
     with np.load(io.BytesIO(blob), allow_pickle=False) as z:
+        # Sizes from the .npy headers, before anything is decompressed.
+        check_npz(z, max_bytes=max_bytes)
         header = json.loads(bytes(z["__header__"]).decode())
         if header.get("codec") != _BLOB_CODEC:
             raise ValueError(

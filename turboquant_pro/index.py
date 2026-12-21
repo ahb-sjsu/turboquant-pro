@@ -142,13 +142,26 @@ def _check_new_ids(ids, m: int) -> np.ndarray:
 
 @dataclass
 class DriftReport:
-    """Whether the stored PCA basis is still a good fit for new data."""
+    """Whether the index still retrieves well on new data.
 
-    mean_shift: float  # ||mean(new) - stored_mean|| / ||stored_mean||
+    ``stale`` rests on a recall probe (issue #354): recall@k of the index's
+    quantizer on a sample of the new batch, against the same probe on the data
+    the index was built from. ``None`` means the probe could not decide (see
+    ``reason``); it is never reported as "not stale". Retained variance and
+    mean shift are diagnostics: with a full-dimension basis retained variance
+    is 1.0 whatever the data.
+    """
+
+    mean_shift: float  # ||mean(new) - stored_mean|| / ||stored_mean|| (diagnostic)
     retained_var_fit: float  # variance fraction the basis kept at build time
     retained_var_new: float  # variance fraction it keeps on the new batch
-    retained_var_drop: float  # fit - new (positive = basis is losing signal)
-    stale: bool  # drop exceeds the threshold
+    retained_var_drop: float  # fit - new (diagnostic)
+    stale: bool | None  # recall_drop > max_recall_drop; None = undetermined
+    recall_fit: float | None = None  # probe recall@k on the build data
+    recall_new: float | None = None  # the same probe on the new batch
+    recall_drop: float | None = None  # fit - new
+    probe: dict | None = None  # {"k", "rows", "queries", "baseline"}
+    reason: str = ""
 
     def as_dict(self) -> dict:
         return {
@@ -157,7 +170,50 @@ class DriftReport:
             "retained_var_new": self.retained_var_new,
             "retained_var_drop": self.retained_var_drop,
             "stale": self.stale,
+            "recall_fit": self.recall_fit,
+            "recall_new": self.recall_new,
+            "recall_drop": self.recall_drop,
+            "probe": self.probe,
+            "reason": self.reason,
         }
+
+
+#: The drift probe: recall@k of an index's quantizer on a sample of rows, the
+#: first ``queries`` of them querying the rest, scored in the index's metric.
+_PROBE_K = 10
+_PROBE_MAX_ROWS = 1000
+#: Rows of build data whose probe recall is stored, for an index that keeps no
+#: originals (with originals, the baseline is measured at the batch's size).
+_PROBE_STORED_ROWS = 300
+
+
+def _probe_shape(rows: int) -> tuple[int, int] | None:
+    """``(rows, queries)`` for a probe over ``rows`` rows, or None if too few."""
+    rows = min(int(rows), _PROBE_MAX_ROWS)
+    queries = min(100, rows // 4)
+    if queries < 2 or rows - queries < 2 * _PROBE_K:
+        return None
+    return rows, queries
+
+
+def _drift_probe_from_meta(meta: dict) -> dict | None:
+    """The stored build-time drift probe, checked; None in older files."""
+    p = meta.get("drift_probe")
+    if p is None:
+        return None
+    ok = (
+        isinstance(p, dict)
+        and all(isinstance(p.get(f), int) for f in ("k", "rows", "queries"))
+        and isinstance(p.get("recall"), (int, float))
+        and 0 < p["queries"] < p["rows"]
+        and 0 < p["k"] <= p["rows"] - p["queries"]
+        and 0.0 <= p["recall"] <= 1.0
+        and isinstance(p.get("se"), (int, float))
+        and 0.0 <= p["se"] <= 1.0
+    )
+    if not ok:
+        raise IndexCorruptionError(f"meta drift_probe is malformed: {p!r}")
+    return {f: p[f] for f in ("k", "rows", "queries", "recall", "se")}
 
 
 def _codebook_from_meta(meta: dict) -> str:
@@ -211,6 +267,8 @@ class TQEIndex:
         self._next_id = 0
         self._id_pos: dict[int, int] | None = {}
         self._mmap = False  # True when opened memory-mapped (read/search only)
+        # Build-time drift-probe recall (stored in meta; see drift()).
+        self._drift_probe: dict | None = None
         # The last search's scorer provenance (turboquant_pro.scorer.provenance).
         self.last_scorer: dict | None = None
 
@@ -252,6 +310,17 @@ class TQEIndex:
             codebook=codebook,
         )
         idx._append(x, ids, keep_originals=keep_originals)
+        shape = _probe_shape(min(n, _PROBE_STORED_ROWS))
+        if shape is not None:
+            rows, queries = shape
+            recall, se = idx._probe_recall(x, rows, queries)
+            idx._drift_probe = {
+                "k": _PROBE_K,
+                "rows": rows,
+                "queries": queries,
+                "recall": recall,
+                "se": se,
+            }
         return idx
 
     # ------------------------------------------------------------------ #
@@ -330,6 +399,7 @@ class TQEIndex:
             "n_live": int(self.n_live),
             "next_id": int(self._next_id),
             "fit_retained_var": self._fit_retained_var,
+            **({"drift_probe": self._drift_probe} if self._drift_probe else {}),
             "has_originals": has_originals,
             "arrays": arrays,
         }
@@ -426,6 +496,7 @@ class TQEIndex:
             codebook=_codebook_from_meta(meta),
         )
         idx._created_utc = meta.get("created_utc", idx._created_utc)
+        idx._drift_probe = _drift_probe_from_meta(meta)
         # Restore the ADC payload directly — no recompute. A RAM open unpacks
         # v3 packed codes fully (the kernel + mutation paths want uint8/dim).
         codes = np.ascontiguousarray(arr("codes"))
@@ -498,6 +569,7 @@ class TQEIndex:
             codebook=_codebook_from_meta(meta),
         )
         idx._created_utc = meta.get("created_utc", idx._created_utc)
+        idx._drift_probe = _drift_probe_from_meta(meta)
         idx._mmap = True
         # Big arrays stay memory-mapped; search reads slices on demand. v3
         # packed codes stay packed on disk behind a PackedCodes view — a probe
@@ -933,15 +1005,54 @@ class TQEIndex:
             seed=seed,
         )
 
-    def drift(
-        self, embeddings: np.ndarray, var_drop_threshold: float = 0.05
-    ) -> DriftReport:
-        """Is the stored PCA basis still a good fit for ``embeddings``?
+    def _probe_recall(
+        self, x: np.ndarray, rows: int, queries: int, k: int = _PROBE_K
+    ) -> tuple[float, float]:
+        """``(recall, standard error)``: recall@k of this index's quantizer on
+        ``rows`` rows of ``x`` (a fixed sample), the first ``queries`` querying
+        the rest; exact neighbours against neighbours among the reconstructed
+        rows, in the index's metric. The error is over queries."""
+        if len(x) > rows:
+            pick = np.sort(np.random.default_rng(0).choice(len(x), rows, replace=False))
+            x = x[pick]
+        x = np.asarray(x, dtype=np.float32)
+        q, c = x[:queries], x[queries:rows]
+        recon = np.asarray(
+            self._pipeline.decompress_batch(self._pipeline.compress_batch(c)),
+            dtype=np.float32,
+        )
+        exact = exact_scores(q, c, self._metric)
+        approx = exact_scores(q, recon, self._metric)
+        te = np.argpartition(-exact, k - 1, axis=1)[:, :k]
+        ta = np.argpartition(-approx, k - 1, axis=1)[:, :k]
+        per_query = np.array(
+            [len(set(a.tolist()) & set(b.tolist())) / k for a, b in zip(te, ta)]
+        )
+        se = float(per_query.std(ddof=1) / np.sqrt(len(per_query)))
+        return float(per_query.mean()), se
 
-        Compares the variance fraction the basis retains on the new batch to what
-        it retained at fit time, plus the shift of the batch mean. A large drop
-        means the basis is stale — recompress (recreate) before recall silently
-        erodes.
+    def drift(
+        self,
+        embeddings: np.ndarray,
+        var_drop_threshold: float = 0.05,
+        max_recall_drop: float = 0.05,
+    ) -> DriftReport:
+        """Does the index still retrieve well on ``embeddings``?
+
+        ``stale`` is decided on recall, not variance (issue #354): recall@10 of
+        the index's quantizer on a sample of the new batch (up to 1,000 rows, a
+        quarter of them, at most 100, querying the rest) against the same probe
+        on the build data. The baseline is measured now on stored originals
+        when the index keeps them, at the batch's own sample size; otherwise it
+        is the probe stored at build time (300 rows), and the batch needs at
+        least that many rows. ``stale`` is True when recall falls by more than
+        ``max_recall_drop`` plus two standard errors of the difference, False
+        when it falls by less than the allowance minus that margin, and
+        ``None`` (with ``reason``) otherwise or when the probe cannot run:
+        never a silent "not stale". Larger batches narrow the margin.
+
+        Retained variance and mean shift are reported as diagnostics;
+        ``var_drop_threshold`` is kept for callers and no longer decides.
         """
         x = np.asarray(embeddings, dtype=np.float32)
         if x.ndim != 2 or x.shape[1] != self._pca.input_dim:
@@ -957,13 +1068,88 @@ class TQEIndex:
             np.linalg.norm(x.mean(axis=0) - self._pca._mean)
             / max(np.linalg.norm(self._pca._mean), 1e-12)
         )
-        drop = self._fit_retained_var - retained_new
-        return DriftReport(
+        diag = dict(
             mean_shift=mean_shift,
             retained_var_fit=self._fit_retained_var,
             retained_var_new=retained_new,
-            retained_var_drop=drop,
-            stale=bool(drop > var_drop_threshold),
+            retained_var_drop=self._fit_retained_var - retained_new,
+        )
+
+        base: float | None = None
+        base_se = 0.0
+        shape = None
+        baseline = ""
+        if self._originals is not None:
+            live = np.flatnonzero(self._tomb == 0)
+            shape = _probe_shape(min(len(x), len(live)))
+            if shape is not None:
+                # Gather only the sampled rows (originals may be memory-mapped).
+                sel = live
+                if len(live) > shape[0]:
+                    rng = np.random.default_rng(0)
+                    sel = np.sort(rng.choice(live, shape[0], replace=False))
+                base, base_se = self._probe_recall(
+                    np.asarray(self._originals[sel]), *shape
+                )
+                baseline = "stored originals"
+        elif self._drift_probe is not None:
+            p = self._drift_probe
+            if len(x) >= p["rows"]:
+                shape, base = (p["rows"], p["queries"]), float(p["recall"])
+                base_se = float(p["se"])
+                baseline = "build-time probe"
+            else:
+                return DriftReport(
+                    **diag,
+                    stale=None,
+                    reason=(
+                        f"the build-time probe used {p['rows']} rows; the batch "
+                        f"has {len(x)}: pass at least {p['rows']} rows"
+                    ),
+                )
+        if base is None or shape is None:
+            why = (
+                "too few rows to probe recall"
+                if self._originals is not None
+                else "the index keeps no originals and stores no build-time "
+                "probe (written before drift probes): rebuild it to check drift"
+            )
+            return DriftReport(**diag, stale=None, reason=why)
+
+        rows, queries = shape
+        new, new_se = self._probe_recall(x, rows, queries)
+        drop = base - new
+        # The bar is in noise units: stale or fresh only when the drop clears
+        # the allowance by two standard errors; in between, undetermined.
+        margin = 2.0 * float(np.hypot(base_se, new_se))
+        if drop - margin > max_recall_drop:
+            stale: bool | None = True
+        elif drop + margin <= max_recall_drop:
+            stale = False
+        else:
+            stale = None
+        reason = (
+            f"recall@{_PROBE_K} {base:.3f} ({baseline}) -> {new:.3f} (new batch): "
+            f"drop {drop:.3f} +/- {margin:.3f} against an allowance of "
+            f"{max_recall_drop}"
+        )
+        if stale is None:
+            reason += f"; too close to call on {rows} rows: pass more rows"
+        return DriftReport(
+            **diag,
+            stale=stale,
+            recall_fit=round(base, 6),
+            recall_new=round(new, 6),
+            recall_drop=round(drop, 6),
+            probe={
+                "k": _PROBE_K,
+                "rows": rows,
+                "queries": queries,
+                "baseline": baseline,
+                "max_recall_drop": max_recall_drop,
+                "margin": round(margin, 6),
+            },
+            reason=reason,
         )
 
     # ------------------------------------------------------------------ #

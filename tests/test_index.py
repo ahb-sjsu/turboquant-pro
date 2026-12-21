@@ -186,15 +186,53 @@ def test_no_originals_search_still_works(tmp_path):
 
 def test_drift_flags_distribution_shift(tmp_path):
     # Same distribution = a held-out split of one generation (shared subspace).
-    big = _corpus(1300, dim=64, seed=0)
-    idx = TQEIndex.create(big[:1000], output_dim=32, bits=4)
-    assert not idx.drift(big[1000:]).stale
+    big = _corpus(3000, dim=64, seed=0)
+    idx = TQEIndex.create(big[:2000], output_dim=32, bits=4)
+    fresh = idx.drift(big[2000:])
+    assert fresh.stale is False, fresh.reason
     # A full-rank isotropic batch the 32-d basis cannot capture: stale.
     rng = np.random.default_rng(7)
-    shifted = (rng.standard_normal((300, 64)) * 3.0 + 5.0).astype(np.float32)
+    shifted = (rng.standard_normal((1000, 64)) * 3.0 + 5.0).astype(np.float32)
     report = idx.drift(shifted)
     assert report.retained_var_new < report.retained_var_fit
-    assert report.stale
+    assert report.stale is True, report.reason
+
+
+def test_drift_decides_on_recall_for_a_full_dimension_index():
+    # Issue #354: with output_dim == input_dim retained variance is always 1.0,
+    # so it cannot decide; the recall probe does.
+    rng = np.random.default_rng(0)
+    scale = np.linspace(3, 0.1, 64).astype(np.float32)
+    x = rng.standard_normal((4000, 64)).astype(np.float32) * scale
+    idx = TQEIndex.create(x, bits=3)
+    q, _ = np.linalg.qr(rng.standard_normal((64, 64)))
+    new = ((rng.standard_normal((2000, 64)) * scale[::-1]) @ q + 5.0).astype(np.float32)
+    r = idx.drift(new)
+    assert r.retained_var_new == pytest.approx(1.0, abs=1e-4)
+    assert r.stale is True, r.reason
+    assert r.recall_new < r.recall_fit
+    same = rng.standard_normal((1500, 64)).astype(np.float32) * scale
+    assert idx.drift(same).stale is False
+
+
+def test_drift_without_originals_uses_the_stored_probe(tmp_path):
+    big = _corpus(2600, dim=64, seed=1)
+    idx = TQEIndex.create(big[:1600], output_dim=32, bits=4, keep_originals=False)
+    p = str(tmp_path / "noorig.tqe")
+    idx.save(p)
+    back = TQEIndex.open(p)
+    assert back._drift_probe == idx._drift_probe and back._drift_probe["se"] >= 0
+    r = back.drift(big[1600:])
+    assert r.probe["baseline"] == "build-time probe"
+    assert r.stale is not True
+    small = back.drift(big[1600:1700])  # fewer rows than the stored probe
+    assert small.stale is None and "rows" in small.reason
+
+
+def test_drift_is_undetermined_not_fresh_on_a_tiny_batch():
+    idx = TQEIndex.create(_corpus(1500, dim=64), output_dim=32, bits=4)
+    r = idx.drift(_corpus(20, dim=64, seed=9))
+    assert r.stale is None and r.reason
 
 
 # --------------------------------------------------------------------------- #
@@ -315,7 +353,7 @@ def test_mmap_certify_drift_and_delete_exclusion(tmp_path):
     assert not (set(range(40)) & set(got.ravel().tolist()))
     # certify + drift work over memmapped arrays
     assert not mm.certify(sample=200, n_anchors=100).vacuous
-    assert not mm.drift(corpus[500:700]).stale
+    assert mm.drift(corpus[500:700]).stale is not True
     assert mm.n_live == 960 and mm.stats()["n_rows"] == 1000
 
 

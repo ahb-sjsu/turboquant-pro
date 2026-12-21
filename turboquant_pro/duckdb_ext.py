@@ -37,6 +37,8 @@ from typing import Any
 
 import numpy as np
 
+from . import _args
+
 __all__ = [
     "scan_reader",
     "search_table",
@@ -214,6 +216,9 @@ def _digest_guard(con: Any, tables: list[str]) -> str:
     """Refuse, not warn: one distinct area_map_digest across the relations."""
     digests: set[str] = set()
     for t in tables:
+        # Every helper names its relations through this guard first, so the
+        # check here covers the queries they build from the same names.
+        _args.sql_name(t, "relation name")
         rows = con.sql(f"SELECT DISTINCT area_map_digest FROM {t}").fetchall()
         digests.update(r[0] for r in rows)
     if len(digests) != 1:

@@ -32,7 +32,8 @@ from __future__ import annotations
 import logging
 import re
 import time
-from dataclasses import dataclass
+import warnings
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -55,6 +56,14 @@ class AutoCompressResult:
         mean_cosine: Mean cosine similarity of round-trip reconstruction.
         min_cosine: Minimum cosine similarity.
         candidates: All Pareto-optimal configurations found.
+        met_target: Whether ``config`` meets the target. ``False`` means no
+            candidate met it and ``config`` is the best on the target's own
+            axis: report it, do not accept it.
+        target: The target the sweep selected on.
+        skipped: Candidates the sample could not support, each with a reason
+            (a PCA dimension needs at least that many fitting rows).
+        fit_overlaps_eval: True when the corpus was too small to hold the
+            evaluation rows out of the PCA fit, so quality reads optimistic.
     """
 
     config: dict
@@ -63,6 +72,10 @@ class AutoCompressResult:
     mean_cosine: float
     min_cosine: float
     candidates: list[dict]
+    met_target: bool = False
+    target: str = ""
+    skipped: list[dict] = field(default_factory=list)
+    fit_overlaps_eval: bool = False
 
 
 # ------------------------------------------------------------------ #
@@ -125,13 +138,82 @@ def _meets_target(metric: str, op: str, threshold: float, result: dict) -> bool:
     return False
 
 
+#: The retrieval metric a ``ratio`` target is traded against (a ratio target
+#: says how small, not how good; quality is still judged on retrieval).
+RATIO_QUALITY = "recall@10"
+
+#: PCA is fitted on at least this many rows, and on at least twice the
+#: output dimension when the corpus has them.
+MIN_FIT_ROWS = 1000
+
+
+def quality_key(metric: str) -> str:
+    """The candidate field a target's metric ranks on."""
+    if metric == "cosine":
+        return "mean_cosine"
+    if metric == "ratio":
+        return RATIO_QUALITY
+    return metric
+
+
+def select_candidate(candidates: list[dict], target: str) -> tuple[dict, bool]:
+    """Pick the candidate a target asks for; return ``(best, met_target)``.
+
+    Among candidates meeting the target: the most compressed for a quality
+    target (recall, cosine), the best recall for a ratio target. When none
+    meets it, the best on the target's own axis, with ``met_target`` False.
+    Used by :func:`auto_compress` and by ``tqp plan embeddings`` under a
+    byte budget, so both select on the declared metric (issue #356).
+    """
+    if not candidates:
+        raise ValueError("no candidates to select from")
+    metric, op, threshold = _parse_target(target)
+    q = quality_key(metric)
+    meeting = [c for c in candidates if _meets_target(metric, op, threshold, c)]
+    if meeting:
+        if metric == "ratio":
+            return max(meeting, key=lambda c: (c[q], c["ratio"])), True
+        return max(meeting, key=lambda c: (c["ratio"], c[q])), True
+    return max(candidates, key=lambda c: (c[q], c["ratio"])), False
+
+
+def fit_pca(fit_rows: np.ndarray, pca_dim: int):
+    """Fit ``PCAMatryoshka`` to ``pca_dim`` on ``max(MIN_FIT_ROWS, 2 * pca_dim)``
+    of ``fit_rows`` (all of them if fewer). Raises ``ValueError`` when there are
+    fewer rows than components."""
+    from .pca import PCAMatryoshka
+
+    n_fit = min(len(fit_rows), max(MIN_FIT_ROWS, 2 * pca_dim))
+    if n_fit < pca_dim:
+        raise ValueError(
+            f"PCA to {pca_dim} dimensions needs at least {pca_dim} fitting rows; "
+            f"{len(fit_rows)} are available"
+        )
+    pca = PCAMatryoshka(input_dim=fit_rows.shape[1], output_dim=pca_dim)
+    pca.fit(fit_rows[:n_fit])
+    return pca
+
+
+def split_eval_fit(
+    n: int, sample_size: int, rng: np.random.Generator
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Indices ``(eval, fit, overlaps)``: ``sample_size`` evaluation rows held
+    out of the fitting rows. When ``n <= sample_size`` every row does both and
+    ``overlaps`` is True."""
+    if n <= sample_size:
+        idx = np.arange(n)
+        return idx, idx, True
+    perm = rng.permutation(n)
+    return np.sort(perm[:sample_size]), np.sort(perm[sample_size:]), False
+
+
 # ------------------------------------------------------------------ #
 # Sweep engine                                                         #
 # ------------------------------------------------------------------ #
 
 
 def _evaluate_config(
-    embeddings: np.ndarray,
+    pca,
     sample: np.ndarray,
     pca_dim: int | None,
     bits: int,
@@ -140,96 +222,59 @@ def _evaluate_config(
     seed: int,
     recall_ks: tuple[int, ...] = (),
 ) -> dict:
-    """Evaluate one compression configuration.
+    """Evaluate one compression configuration on the held-out ``sample``.
 
+    ``pca`` is the basis already fitted for ``pca_dim`` (``None`` when no PCA
+    is applied); it is fitted once per dimension, not once per configuration.
     ``recall_ks`` names the retrieval cut-offs the target actually cares about;
     for each ``k`` a true recall@k (exact vs. reconstructed rankings, via
     :func:`~turboquant_pro.autotune.compute_recall_at_k`) is measured and stored
     as ``result["recall@k"]``. Cosine is kept only as a labeled diagnostic.
     """
     from .autotune import compute_recall_at_k
-    from .pca import PCAMatryoshka
     from .pgvector import TurboQuantPGVector
 
-    dim = embeddings.shape[1]
+    dim = sample.shape[1]
     label_parts = []
 
     t0 = time.perf_counter()
 
-    if pca_dim is not None and pca_dim < dim:
-        pca = PCAMatryoshka(input_dim=dim, output_dim=pca_dim)
-        pca.fit(embeddings[:1000])
-
+    if pca is not None and pca_dim is not None and pca_dim < dim:
+        label_parts.append(f"PCA-{pca_dim}")
         if weighted:
             pipeline = pca.with_weighted_quantizer(avg_bits=avg_bits, seed=seed)
-            label_parts.append(f"PCA-{pca_dim}")
             label_parts.append("+".join(f"{n}d@{b}b" for n, b in pipeline.bit_schedule))
-
-            sims = []
-            recons = []
-            compressed_list = []
-            for emb in sample:
-                c = pipeline.compress(emb)
-                r = pipeline.decompress(c)
-                sim = float(
-                    np.dot(emb, r) / (np.linalg.norm(emb) * np.linalg.norm(r) + 1e-30)
-                )
-                sims.append(sim)
-                recons.append(r)
-                compressed_list.append(c)
-
-            sims_arr = np.array(sims)
-            ratio = pipeline.compression_ratio
+            compressed_list = [pipeline.compress(emb) for emb in sample]
+            recons = np.stack([pipeline.decompress(c) for c in compressed_list])
         else:
             pipeline = pca.with_quantizer(bits=bits, seed=seed)
-            label_parts.append(f"PCA-{pca_dim}")
             label_parts.append(f"TQ{bits}")
-
-            sims = []
-            recons = []
-            compressed_list = []
-            for emb in sample:
-                c = pipeline.compress(emb)
-                r = pipeline.decompress(c)
-                sim = float(
-                    np.dot(emb, r) / (np.linalg.norm(emb) * np.linalg.norm(r) + 1e-30)
-                )
-                sims.append(sim)
-                recons.append(r)
-                compressed_list.append(c)
-
-            sims_arr = np.array(sims)
-            ratio = pipeline.compression_ratio
+            compressed_list = pipeline.compress_batch(sample)
+            recons = np.asarray(pipeline.decompress_batch(compressed_list))
+        ratio = pipeline.compression_ratio
     else:
         # No PCA, just TurboQuant
         tq = TurboQuantPGVector(dim=dim, bits=bits, seed=seed)
         label_parts.append(f"TQ{bits}")
-
-        sims = []
-        recons = []
-        compressed_list = []
-        for emb in sample:
-            c = tq.compress_embedding(emb)
-            r = tq.decompress_embedding(c)
-            sim = float(
-                np.dot(emb, r) / (np.linalg.norm(emb) * np.linalg.norm(r) + 1e-30)
-            )
-            sims.append(sim)
-            recons.append(r)
-            compressed_list.append(c)
-
-        sims_arr = np.array(sims)
+        compressed_list = tq.compress_batch(sample)
+        recons = np.asarray(tq.decompress_batch(compressed_list))
         bytes_per_emb = compressed_list[0].size_bytes
         ratio = (dim * 4) / bytes_per_emb
+
+    recons = recons.astype(np.float32, copy=False)
+    num = np.einsum("ij,ij->i", sample, recons)
+    den = np.linalg.norm(sample, axis=1) * np.linalg.norm(recons, axis=1) + 1e-30
+    sims_arr = num / den
 
     # Measure true recall@k for the cut-offs the target asks about. Queries and
     # corpus are split out of the evaluation sample (as compute_recall_at_k does),
     # comparing exact rankings against rankings over the reconstructed vectors.
     recall_metrics: dict[str, float] = {}
     if recall_ks:
-        recon_arr = np.asarray(recons, dtype=np.float32)
+        recon_arr = recons
         sample_arr = np.asarray(sample, dtype=np.float32)
-        n_queries = max(1, min(len(sample_arr) // 2, 50))
+        # A fifth of the held-out sample queries the other four fifths.
+        n_queries = max(1, min(len(sample_arr) // 5, 200))
         for k in recall_ks:
             recall_metrics[f"recall@{k}"] = round(
                 compute_recall_at_k(sample_arr, recon_arr, n_queries, k), 6
@@ -283,8 +328,8 @@ def _pareto_filter(
 
 def auto_compress(
     embeddings: np.ndarray,
-    target: str = "cosine > 0.95",
-    sample_size: int = 100,
+    target: str = "recall@10 >= 0.90",
+    sample_size: int = 1000,
     pca_dims: list[int] | None = None,
     bit_widths: list[int] | None = None,
     seed: int = 42,
@@ -300,16 +345,22 @@ def auto_compress(
         embeddings: 2D float32 array of shape ``(n, dim)``.
         target: Quality constraint string.  Supported formats:
 
-            - ``"recall@10 >= 0.90"`` — true recall@k (exact vs. reconstructed
-              rankings); the acceptance signal that matches how the vectors are
-              used, and the one to prefer.
-            - ``"cosine > 0.97"`` — mean cosine similarity (a reconstruction
-              diagnostic, not a retrieval guarantee; can read high while ranking
-              collapses).
-            - ``"ratio > 20"`` — minimum compression ratio.
+            - ``"recall@10 >= 0.90"`` (the default) — true recall@k (exact vs.
+              reconstructed rankings); the acceptance signal that matches how
+              the vectors are used.
+            - ``"ratio > 20"`` — minimum compression ratio; among recipes that
+              reach it, the one with the best recall@10 is chosen.
+            - ``"cosine > 0.97"`` — mean cosine similarity. A reconstruction
+              diagnostic, not a retrieval guarantee (it can read high while
+              ranking collapses); accepted with a warning.
 
-        sample_size: Number of embeddings to evaluate quality on
-            (random subsample for speed).
+        sample_size: Rows held out to measure quality on (default 1000). A
+            fifth of them query the rest. PCA is fitted on the other rows, on
+            ``max(1000, 2 * pca_dim)`` of them; a PCA dimension the corpus
+            cannot fit is skipped and listed in ``skipped``. When the corpus
+            has no more than ``sample_size`` rows, every row both fits and
+            evaluates and ``fit_overlaps_eval`` is set. Recall on a sample is
+            higher than on a full corpus (fewer near neighbours to confuse).
         pca_dims: PCA output dimensions to sweep.  ``None`` auto-selects
             based on input dim (e.g., ``[dim, dim//2, dim//4]``).
         bit_widths: Bit widths to sweep.  Default ``[2, 3, 4]``.
@@ -317,8 +368,10 @@ def auto_compress(
         verbose: Print progress and results.
 
     Returns:
-        AutoCompressResult with the best config, compressed data,
-        and all Pareto-optimal candidates.
+        AutoCompressResult with the best config, compressed data, all
+        Pareto-optimal candidates and ``met_target``. When nothing meets the
+        target, ``config`` is the best on the target's axis and
+        ``met_target`` is False.
 
     Example::
 
@@ -331,12 +384,21 @@ def auto_compress(
 
     n, dim = embeddings.shape
     metric, op, threshold = _parse_target(target)
+    if metric == "cosine":
+        warnings.warn(
+            "a cosine target selects on reconstruction cosine, a diagnostic that "
+            "can read high while ranking collapses; prefer 'recall@10 >= 0.90'",
+            UserWarning,
+            stacklevel=2,
+        )
 
-    # If the target is a recall@k constraint, measure that exact k (never alias
-    # it to cosine). Cosine/ratio targets need no retrieval evaluation.
-    recall_ks: tuple[int, ...] = ()
+    # Recall is measured at the target's own k (never aliased to cosine), and
+    # always at 10 so every recipe carries a retrieval number; a ratio target
+    # is traded against recall@10.
+    ks = {int(RATIO_QUALITY.split("@", 1)[1])}
     if metric.startswith("recall@"):
-        recall_ks = (int(metric.split("@", 1)[1]),)
+        ks.add(int(metric.split("@", 1)[1]))
+    recall_ks = tuple(sorted(ks))
 
     if bit_widths is None:
         bit_widths = [2, 3, 4]
@@ -350,13 +412,11 @@ def auto_compress(
                 candidates_dims.append(d)
         pca_dims = sorted(set(candidates_dims), reverse=True)
 
-    # Subsample for evaluation speed
+    # Evaluation rows are held out of the PCA fit (issue #355).
     rng = np.random.default_rng(seed)
-    if n > sample_size:
-        sample_idx = rng.choice(n, sample_size, replace=False)
-        sample = embeddings[sample_idx]
-    else:
-        sample = embeddings
+    eval_idx, fit_idx, overlaps = split_eval_fit(n, sample_size, rng)
+    sample = embeddings[eval_idx]
+    fit_rows = embeddings[fit_idx]
 
     if verbose:
         print(f"Auto-compress: {n:,} x {dim}d, target: {target}")
@@ -364,14 +424,32 @@ def auto_compress(
         print()
 
     candidates = []
+    skipped: list[dict] = []
 
     for pca_dim in pca_dims:
         effective_dim = pca_dim if pca_dim < dim else None
+        pca = None
+        if effective_dim is not None and len(fit_rows) < effective_dim:
+            skipped.append(
+                {
+                    "pca_dim": effective_dim,
+                    "reason": (
+                        f"PCA to {effective_dim} dimensions needs at least "
+                        f"{effective_dim} fitting rows; {len(fit_rows)} are "
+                        "available"
+                    ),
+                }
+            )
+            if verbose:
+                print(f"  skip PCA-{effective_dim}: {skipped[-1]['reason']}")
+            continue
+        if effective_dim is not None:
+            pca = fit_pca(fit_rows, effective_dim)  # once per dimension
 
         for bits in bit_widths:
             # Uniform quantization
             result = _evaluate_config(
-                embeddings,
+                pca,
                 sample,
                 effective_dim,
                 bits,
@@ -383,18 +461,13 @@ def auto_compress(
             candidates.append(result)
 
             if verbose:
-                print(
-                    f"  {result['label']:>30s}  "
-                    f"cosine={result['mean_cosine']:.4f}  "
-                    f"ratio={result['ratio']:>5.1f}x  "
-                    f"({result['time_s']:.2f}s)"
-                )
+                _print_candidate(result, recall_ks)
 
         # Eigenweighted (only if PCA is applied)
         if effective_dim is not None:
             for avg in [2.5, 3.0, 3.5]:
                 result = _evaluate_config(
-                    embeddings,
+                    pca,
                     sample,
                     effective_dim,
                     3,
@@ -406,40 +479,28 @@ def auto_compress(
                 candidates.append(result)
 
                 if verbose:
-                    print(
-                        f"  {result['label']:>30s}  "
-                        f"cosine={result['mean_cosine']:.4f}  "
-                        f"ratio={result['ratio']:>5.1f}x  "
-                        f"({result['time_s']:.2f}s)"
-                    )
+                    _print_candidate(result, recall_ks)
 
-    # Filter to Pareto-optimal along the target's own quality axis. "ratio"
-    # targets have no separate quality axis, so fall back to the cosine diagnostic.
-    quality_key = "mean_cosine" if metric in ("cosine", "ratio") else metric
-    pareto = _pareto_filter(candidates, quality_key=quality_key)
+    if not candidates:
+        raise ValueError(
+            f"no candidate could be evaluated on {n} rows: "
+            + "; ".join(sk["reason"] for sk in skipped)
+        )
 
-    # Find best that meets the target
-    meeting = [c for c in pareto if _meets_target(metric, op, threshold, c)]
-
-    if meeting:
-        # Among those meeting the target, pick the one with highest compression
-        best = max(meeting, key=lambda c: c["ratio"])
-    else:
-        # Nothing meets the target — pick the highest quality on the target's own
-        # axis (best recall for a recall target, not the cosine diagnostic).
-        best = max(candidates, key=lambda c: c[quality_key])
+    # Pareto frontier and selection, both on the target's own quality axis.
+    pareto = _pareto_filter(candidates, quality_key=quality_key(metric))
+    best, met = select_candidate(pareto, target)
+    if not met:
+        # The frontier keeps the best on the axis, so this is the overall best.
+        logger.warning("no configuration meets target %r", target)
         if verbose:
             print(
                 f"\nWARNING: No config meets target '{target}'. "
-                f"Returning highest quality instead."
+                f"Returning the best on {quality_key(metric)}, not accepted."
             )
 
     if verbose:
-        print(
-            f"\nBest: {best['label']} — "
-            f"cosine={best['mean_cosine']:.4f}, "
-            f"ratio={best['ratio']}x"
-        )
+        print(f"\nBest: {best['label']} — ratio={best['ratio']}x, met={met}")
 
     # Strip compressed lists from candidates for memory
     pareto_clean = [{k: v for k, v in c.items() if k != "compressed"} for c in pareto]
@@ -451,4 +512,18 @@ def auto_compress(
         mean_cosine=best["mean_cosine"],
         min_cosine=best["min_cosine"],
         candidates=pareto_clean,
+        met_target=met,
+        target=target,
+        skipped=skipped,
+        fit_overlaps_eval=overlaps,
+    )
+
+
+def _print_candidate(result: dict, recall_ks: tuple[int, ...]) -> None:
+    rec = "".join(f"recall@{k}={result[f'recall@{k}']:.4f}  " for k in recall_ks)
+    print(
+        f"  {result['label']:>30s}  {rec}"
+        f"ratio={result['ratio']:>5.1f}x  "
+        f"[cosine {result['mean_cosine']:.4f}]  "
+        f"({result['time_s']:.2f}s)"
     )

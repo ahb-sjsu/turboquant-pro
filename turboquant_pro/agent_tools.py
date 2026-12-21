@@ -68,7 +68,7 @@ def best_compression_at_recall(
     embeddings: np.ndarray,
     k: int = 10,
     min_recall: float = 0.99,
-    sample_size: int = 200,
+    sample_size: int = 1000,
     bit_widths: list[int] | None = None,
     seed: int = 42,
 ) -> dict:
@@ -85,7 +85,8 @@ def best_compression_at_recall(
         embeddings: 2-D float array ``(n, dim)`` -- the corpus to compress.
         k: Retrieval cut-off for recall (top-``k`` neighbours). Default 10.
         min_recall: Acceptance threshold in ``[0, 1]``. Default 0.99.
-        sample_size: Random subsample used to measure quality (speed knob).
+        sample_size: Rows held out of the PCA fit to measure recall on
+            (default 1000; see :func:`~turboquant_pro.auto_compress.auto_compress`).
         bit_widths: Bit widths to try; ``None`` sweeps ``[2, 3, 4]``.
         seed: Determinism seed.
 
@@ -135,7 +136,7 @@ def best_compression_at_recall(
     )
     cfg = result.config
     achieved = _f(cfg.get(f"recall@{k}"))
-    meets = achieved is not None and achieved >= min_recall
+    meets = result.met_target and achieved is not None and achieved >= min_recall
 
     return {
         "tool": "best_compression_at_recall",
@@ -151,6 +152,9 @@ def best_compression_at_recall(
             "weighted": bool(cfg.get("weighted", False)),
         },
         "cosine_diagnostic": _f(result.mean_cosine),
+        "eval_rows": int(len(result.compressed)),
+        "fit_overlaps_eval": bool(result.fit_overlaps_eval),
+        "skipped": list(result.skipped),
         "reproduce_cli": f"tqp plan embeddings --target '{target}'",
         "note": (
             "Accepted on recall@k (retrieval fidelity); cosine is reported as a "

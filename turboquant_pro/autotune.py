@@ -123,11 +123,18 @@ def sample_embeddings(
     """
     try:
         import psycopg2
-    except ImportError:
-        print("ERROR: psycopg2 required. Install with:")
-        print("  pip install turboquant-pro[pgvector]")
-        sys.exit(1)
+    except ImportError as e:
+        # A library raises; only the CLI turns this into an exit status (#371).
+        raise ImportError(
+            "psycopg2 is required: pip install turboquant-pro[pgvector]"
+        ) from e
 
+    from . import _args
+
+    table = _args.sql_name(table, "table name")
+    column = _args.sql_name(column, "column name")
+    if "." in column:
+        raise ValueError(f"column name must not be qualified, got {column!r}")
     conn = psycopg2.connect(dsn)
     cur = conn.cursor()
 
@@ -142,15 +149,15 @@ def sample_embeddings(
     )
     row = cur.fetchone()
     if row is None:
-        print(f"ERROR: No embeddings found in {table}.{column}")
-        sys.exit(1)
+        conn.close()
+        raise ValueError(f"no embeddings found in {table}.{column}")
 
     raw = row[0]
     sample_emb = _parse_embedding(raw)
     input_dim = len(sample_emb)
 
     # Sample randomly
-    n = min(sample_size, total)
+    n = int(min(sample_size, total))
     cur.execute(
         f"SELECT {column} FROM {table} "  # noqa: S608
         f"WHERE {column} IS NOT NULL "
@@ -222,16 +229,29 @@ def evaluate_config(
     top_k: int,
     corpus_size: int,
 ) -> TuneResult:
-    """Evaluate one PCA dim x bit-width configuration."""
+    """Evaluate one PCA dim x bit-width configuration.
+
+    The first half of the sample (at least ``n_queries + top_k`` rows) is the
+    evaluation set; PCA is fitted on the other half, so quality is measured on
+    rows the basis has not seen (issue #355). Raises ``ValueError`` when the
+    fitting half has fewer rows than ``pca_dim``.
+    """
     from .pca import PCAMatryoshka, PCAMatryoshkaPipeline
     from .pgvector import TurboQuantPGVector
 
     input_dim = embeddings.shape[1]
+    n_eval = max(n_queries + top_k + 1, len(embeddings) // 2)
+    fit_rows, embeddings = embeddings[n_eval:], embeddings[:n_eval]
+    if len(fit_rows) < pca_dim:
+        raise ValueError(
+            f"PCA-{pca_dim} needs {pca_dim} fitting rows held out of the "
+            f"{n_eval} evaluation rows; the sample has {n_eval + len(fit_rows)}"
+        )
 
     # Fit PCA
     t0 = time.monotonic()
     pca = PCAMatryoshka(input_dim=input_dim, output_dim=pca_dim)
-    fit_result = pca.fit(embeddings)
+    fit_result = pca.fit(fit_rows)
     fit_time = time.monotonic() - t0
 
     # Create pipeline
@@ -558,18 +578,22 @@ def main_embeddings() -> None:
     if args.bits:
         bit_widths = [int(b) for b in args.bits.split(",")]
 
-    run_autotune(
-        dsn=args.source,
-        table=args.table,
-        column=args.column,
-        sample_size=args.sample_size,
-        pca_dims=pca_dims,
-        bit_widths=bit_widths,
-        min_recall=args.min_recall,
-        n_queries=args.queries,
-        top_k=args.top_k,
-        output=args.output,
-    )
+    try:
+        run_autotune(
+            dsn=args.source,
+            table=args.table,
+            column=args.column,
+            sample_size=args.sample_size,
+            pca_dims=pca_dims,
+            bit_widths=bit_widths,
+            min_recall=args.min_recall,
+            n_queries=args.queries,
+            top_k=args.top_k,
+            output=args.output,
+        )
+    except (ImportError, ValueError) as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 def main_model() -> None:
