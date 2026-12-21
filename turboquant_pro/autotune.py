@@ -620,6 +620,11 @@ def main_model() -> None:
         help="Save analysis to JSON file",
     )
     parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="run Python code shipped with the model (off by default, as in tqp trace)",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
     )
@@ -646,7 +651,7 @@ def main_model() -> None:
         args.model,
         torch_dtype=torch.float16,
         device_map="cpu",
-        trust_remote_code=True,
+        trust_remote_code=args.trust_remote_code,
     )
 
     compressor = ModelCompressor(model)
@@ -661,7 +666,9 @@ def main_model() -> None:
             print(f"Loaded {len(cal_data)} calibration samples")
         from transformers import AutoTokenizer
 
-        tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
+        tokenizer = AutoTokenizer.from_pretrained(
+            args.model, trust_remote_code=args.trust_remote_code
+        )
 
         print(
             f"\nAnalyzing activations ({args.sample_layers} layers, "
