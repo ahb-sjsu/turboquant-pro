@@ -211,7 +211,7 @@ def test_flat_rerank_is_exact_in_the_metric(metric):
     pca = _fitted(train, 16)
     index = ADCIndex(pca.with_quantizer(bits=2), metric=metric).add(db)
     # rerank depth covers the whole corpus, so the result is exact search
-    got = index.search(q, k=10, rerank=len(db), originals=db)
+    got = index.search(q, k=10, rerank=len(db), originals=db, return_scores=False)
     want = np.argsort(-exact_scores(q, db, metric), axis=1, kind="stable")[:, :10]
     np.testing.assert_array_equal(got, want)
 

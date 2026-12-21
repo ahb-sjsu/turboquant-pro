@@ -221,13 +221,21 @@ class CodebookTrainer:
         """
         if self._centroids is None:
             raise RuntimeError("Call fit() before saving")
-        np.savez(
-            path,
-            centroids=self._centroids,
-            boundaries=self._boundaries,
-            bits=np.array([self.bits]),
-            n_iterations=np.array([self._n_iterations]),
-        )
+        from ._atomic import atomic_open
+
+        # np.savez appends ".npz" to a name without it; keep that, written
+        # atomically so a crash never leaves a torn codebook file.
+        target = str(path)
+        if not target.endswith(".npz"):
+            target += ".npz"
+        with atomic_open(target, "wb") as f:
+            np.savez(
+                f,
+                centroids=self._centroids,
+                boundaries=self._boundaries,
+                bits=np.array([self.bits]),
+                n_iterations=np.array([self._n_iterations]),
+            )
         logger.info("CodebookTrainer: saved to %s", path)
 
     @classmethod
@@ -288,6 +296,14 @@ class LearnedQuantizer:
         self._tq = TurboQuantPGVector(dim=dim, bits=bits, seed=seed)
         self._tq.centroids = codebook.centroids.copy()
         self._tq.boundaries = codebook.boundaries.copy()
+        # Records must name the table their indices refer to. Labelled "legacy"
+        # (the default), a conforming reader decoded them with the wrong table
+        # and raised nothing (issue #347). The name carries a hash of the table,
+        # so only a quantizer with this exact table decodes them, and the TQE1
+        # writer, which has no way to store the table, refuses them.
+        self._tq.codebook = learned_codebook_name(
+            self._tq.centroids, self._tq.boundaries
+        )
 
         logger.info(
             "LearnedQuantizer: dim=%d, bits=%d, seed=%d",
@@ -368,6 +384,22 @@ class LearnedQuantizer:
             1-D array of cosine similarities, shape ``(n,)``.
         """
         return self._tq.compressed_cosine_similarity(query, compressed_list)
+
+
+LEARNED_PREFIX = "learned:"
+
+
+def learned_codebook_name(centroids: np.ndarray, boundaries: np.ndarray) -> str:
+    """``"learned:<hash>"``: the codebook name a learned table's records carry.
+
+    The hash covers the float32 centroids and boundaries, so two different
+    learned tables never share a name."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for a in (centroids, boundaries):
+        h.update(np.ascontiguousarray(a, dtype=np.float32).tobytes())
+    return LEARNED_PREFIX + h.hexdigest()[:16]
 
 
 def fit_codebook(

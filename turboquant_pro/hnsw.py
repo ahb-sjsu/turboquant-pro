@@ -35,12 +35,14 @@ from __future__ import annotations
 import heapq
 import logging
 import math
+import os
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
+from . import _args, _atomic
 from .ans_codec import ANSCodec
 from .pgvector import CompressedEmbedding, TurboQuantPGVector
 from .telemetry import trace as _trace
@@ -112,6 +114,8 @@ class CompressedHNSW:
         rerank_factor: int = 3,
         seed: int = 42,
     ) -> None:
+        if int(M) < 2:
+            raise ValueError(f"M must be at least 2 (level factor 1/ln M), got {M}")
         self._tq = tq
         self._M = M
         self._ef_construction = ef_construction
@@ -135,9 +139,14 @@ class CompressedHNSW:
         self._entry_point: int | None = None
         self._top_layer: int = -1
 
-        # Incremental persistence state.
+        # Incremental persistence state. ``_file_records`` is the number of node
+        # records in the file (a node rewritten by append() has more than one;
+        # the last wins on load). ``_dirty`` holds saved nodes whose neighbour
+        # lists changed since they were last written.
         self._persist_path: str | None = None
         self._last_saved_count: int = 0
+        self._file_records: int = 0
+        self._dirty: set[int] = set()
 
         # Deterministic RNG for layer selection.
         self._rng: np.random.Generator = np.random.default_rng(seed)
@@ -394,6 +403,7 @@ class CompressedHNSW:
                     n_node.neighbors.append([])
 
                 n_node.neighbors[layer].append((id, dist))
+                self._dirty.add(nid)  # its saved record no longer matches
 
                 # Prune if over capacity.
                 if len(n_node.neighbors[layer]) > M_max:
@@ -435,6 +445,7 @@ class CompressedHNSW:
             List of ``(id, score)`` tuples sorted by **descending**
             similarity (score = 1 - distance).
         """
+        k = _args.check_k(k)
         if self._entry_point is None:
             return []
 
@@ -681,7 +692,7 @@ class CompressedHNSW:
         """
         codec = ANSCodec()
 
-        with open(path, "wb") as f:
+        with _atomic.atomic_open(path, "wb") as f:
             # Header
             f.write(self._MAGIC)
             f.write(struct.pack("<HH", self._M, self._ef_construction))
@@ -708,6 +719,8 @@ class CompressedHNSW:
 
         self._persist_path = path
         self._last_saved_count = len(self._nodes)
+        self._file_records = len(self._nodes)
+        self._dirty.clear()
 
         logger.info(
             "Saved HNSW index to %s (%d vectors, %d bytes)",
@@ -771,6 +784,8 @@ class CompressedHNSW:
                     norm=norm,
                     dim=dim,
                     bits=bits,
+                    seed=seed,
+                    rotation=getattr(tq, "rotation", "qr"),
                     codebook=getattr(tq, "codebook", "legacy"),
                 )
 
@@ -828,6 +843,10 @@ class CompressedHNSW:
         index = cls.load(path, tq)
         index._persist_path = path
         index._last_saved_count = len(index._nodes)
+        with open(path, "rb") as f:
+            f.seek(20)
+            index._file_records = struct.unpack("<I", f.read(4))[0]
+        index._dirty.clear()
 
         # Advance the RNG past the nodes already in the index so that
         # layer assignments for newly inserted nodes are consistent with
@@ -840,9 +859,12 @@ class CompressedHNSW:
     def append(self, path: str | None = None) -> None:
         """Append newly inserted nodes to an existing index file.
 
-        Only nodes inserted since the last :meth:`save`, :meth:`open`, or
-        :meth:`append` call are written.  The header is updated in-place
-        to reflect the new vector count, top layer, and entry point.
+        Writes the nodes inserted since the last :meth:`save`, :meth:`open`,
+        or :meth:`append` call, and a fresh record for every saved node whose
+        neighbour lists changed since (inserts add backward edges to existing
+        nodes; the loader keeps a node's last record). The header is updated
+        in place, after the records, with the record count, top layer and
+        entry point.
 
         New node data is written in the same per-node binary format used
         by :meth:`save`, appended after the existing data.
@@ -868,19 +890,21 @@ class CompressedHNSW:
 
         codec = ANSCodec()
 
-        # Determine which nodes are new.  We rely on insertion-order
-        # iteration of the dict (guaranteed since Python 3.7).  The first
-        # ``_last_saved_count`` nodes were already persisted.
+        # New nodes, plus saved nodes whose neighbour lists changed: inserting
+        # a node adds backward edges to existing ones, and without rewriting
+        # those records no saved node would link to the new ones after a
+        # reopen (issue #346). A rewritten node is a second record for the same
+        # id; the loader keeps the last.
         all_ids = list(self._nodes.keys())
         new_ids = all_ids[self._last_saved_count :]
-
-        if not new_ids:
-            logger.debug("append: no new nodes to write")
+        saved = set(all_ids[: self._last_saved_count])
+        changed = [i for i in all_ids[: self._last_saved_count] if i in self._dirty]
+        if not new_ids and not changed:
+            logger.debug("append: nothing to write")
             return
 
-        # Serialize new nodes into a buffer first.
         buf = bytearray()
-        for node_id in new_ids:
+        for node_id in changed + new_ids:
             node = self._nodes[node_id]
             buf += struct.pack("<i", node.id)
             buf += struct.pack("<f", node.norm)
@@ -894,32 +918,36 @@ class CompressedHNSW:
                 encoded = codec.encode_neighbor_list(layer_neighbors)
                 buf += struct.pack("<H", len(encoded))
                 buf += encoded
+        records = self._file_records + len(changed) + len(new_ids)
+        if records > 0xFFFFFFFF:
+            raise ValueError("record count exceeds the format's uint32; call save()")
 
         with open(path, "r+b") as f:
-            # Update header fields: top_layer, entry_point, n_vectors.
-            # Offsets (from the format spec in save()):
-            #   8 bytes  magic
-            #   2 bytes  M
-            #   2 bytes  ef_construction
-            #  12: top_layer (int32)
-            #  16: entry_point (int32)
-            #  20: n_vectors (uint32)
+            # The records first, then the header: a crash in between leaves
+            # the old header, whose count makes the loader ignore the tail.
+            f.seek(0, 2)  # SEEK_END
+            f.write(buf)
+            f.flush()
+            os.fsync(f.fileno())
+            # Header offsets (format in save()): 12 top_layer, 16 entry_point,
+            # 20 record count.
             f.seek(12)
             f.write(struct.pack("<i", self._top_layer))
             ep = self._entry_point if self._entry_point is not None else -1
             f.write(struct.pack("<i", ep))
-            f.write(struct.pack("<I", len(self._nodes)))
-
-            # Append new node data at the end of the file.
-            f.seek(0, 2)  # SEEK_END
-            f.write(buf)
+            f.write(struct.pack("<I", records))
+            f.flush()
+            os.fsync(f.fileno())
 
         self._persist_path = path
         self._last_saved_count = len(self._nodes)
+        self._file_records = records
+        self._dirty -= saved | set(new_ids)
 
         logger.info(
-            "Appended %d new nodes to %s (total: %d vectors)",
+            "Appended %d new and %d updated nodes to %s (total: %d vectors)",
             len(new_ids),
+            len(changed),
             path,
             len(self._nodes),
         )
@@ -948,7 +976,11 @@ class CompressedHNSW:
                 "or pass a path explicitly."
             )
 
-        if Path(path).exists():
+        if Path(path).exists() and path == self._persist_path:
             self.append(path)
+            # Rewritten records accumulate; compact with a full save once
+            # superseded records outnumber the live nodes.
+            if self._file_records > 2 * max(len(self._nodes), 1):
+                self.save(path)
         else:
             self.save(path)

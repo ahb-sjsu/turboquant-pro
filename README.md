@@ -10,9 +10,13 @@
 **Consumer-aware compression for embedding indexes and LLM KV caches.** TurboQuant Pro compresses each vector by the metric its downstream consumer actually uses — retrieval recall for indexes, attention/generation quality for KV caches — **not reconstruction cosine alone**, which is repeatedly shown here to be blind to quality: for KV-cache keys, a quantizer that reconstructs better gave 675× worse perplexity.
 
 ```bash
-pip install turboquant-pro
-tqp replay embedding_glove_recall --small   # reproduce the headline retrieval claim — CI-gated, runs in seconds
+git clone https://github.com/ahb-sjsu/turboquant-pro && cd turboquant-pro
+pip install -e ".[yaml]"                 # replay reads claims.yaml, so it needs PyYAML
+tqp replay embedding_glove_recall        # reproduce the headline retrieval claim — CI-gated, runs in seconds
 ```
+
+`tqp replay` runs the claim's recorded command (here `benchmarks/canonical_glove.py
+--small` on a bundled GloVe subset) from the repository, so run it in a clone.
 
 - **Embedding retrieval:** on **public data**, preregistered and scored by rule across six arms (GloVe-100, deep-image-96, NYTimes-256, DBpedia ada-002 1M, DBpedia text-embedding-3-large 1M, Wikipedia-1024 10M; RaBitQ in four forms, OPQ and PQ at matched stored bytes), tq-pro **wins at the low-byte end on low-dimensional data, ties RaBitQ and OPQ once the rerank saturates**, and loses only where its own kernel wrapped or at one 132-byte Wikipedia point — [`benchmarks/RESULTS_rabitq_public.md`](benchmarks/RESULTS_rabitq_public.md), ledger status *reproducible*. The private-sample headline — **32× compression at recall@10 ≈ 0.999**, a statistical tie with OPQ and above RaBitQ on a 199k LaBSE sample, **4–20× cheaper to build than OPQ** (RaBitQ itself builds faster) — is a single *reported* run, corroborated at 1M on Gutenberg. The **CI-gated** number is ~9.6× at recall@10 ≈ 0.999 on GloVe-100 (`tqp replay embedding_glove_recall`).
 - **KV caches:** architecture-aware **key** quantization avoids a failure that is invisible to reconstruction metrics — PolarQuant keys read 0.995 cosine yet blow perplexity to ≈10⁴; per-channel keys keep it near fp16.
@@ -47,7 +51,7 @@ pipeline = pca.with_quantizer(bits=3)                 # PCA rotate/truncate + 3-
 index = ADCIndex(pipeline).add(corpus)                # compressed-domain index (100 B/vec: 256×3 bits + a 4-byte norm)
 
 ids, scores = index.search(queries, k=10)                          # single-pass, fast
-ids = index.search(queries, k=10, rerank=5, originals=corpus)   # exact rerank → ~0.9997 (ids only)
+ids, scores = index.search(queries, k=10, rerank=5, originals=corpus, return_scores=True)  # exact rerank → ~0.9997
 ```
 
 `PCAMatryoshka.suggest_output_dim(corpus, target_variance=0.95)` picks the truncation dim from the data's spectrum. Two more ways to spend the same bytes:

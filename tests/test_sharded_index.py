@@ -486,6 +486,54 @@ def test_write_shard_streaming_matches_block(tmp_path):
         assert ulp.max() <= 50, f"{name} differs beyond 50 ULP (max {ulp.max()})"
 
 
+def test_streaming_shard_keeps_the_codebook(tmp_path):
+    # write_shard_streaming built its shard without the basis shard's codebook,
+    # so a lloyd-max index got a legacy second shard (issue #349).
+    corpus = _corpus(1200)
+    out = str(tmp_path / "s")
+    m0 = ShardedIndex.write_shard(
+        out, corpus[:600], 0, 0, output_dim=32, bits=4, codebook="lloyd-max"
+    )
+    m1 = ShardedIndex.write_shard_streaming(
+        out, [corpus[600:900], corpus[900:]], 1, ids_start=600
+    )
+    for f in ("shard_00000.tqe", "shard_00001.tqe"):
+        assert TQEIndex.open(os.path.join(out, f))._codebook == "lloyd-max"
+    assert m0["quantizer"] == m1["quantizer"]
+    sh = ShardedIndex.finalize_manifest(out, [m1, m0])
+    ids, _ = sh.search(corpus[:5], k=1)
+    assert (ids[:, 0] == np.arange(5)).mean() >= 0.8
+
+
+def test_finalize_refuses_shards_with_different_quantizers(tmp_path):
+    corpus = _corpus(1200)
+    out = str(tmp_path / "s")
+    m0 = ShardedIndex.write_shard(out, corpus[:600], 0, 0, output_dim=32, bits=4)
+    m1 = ShardedIndex.write_shard(out, corpus[600:], 1, 600)
+    assert m1["quantizer"] == m0["quantizer"]  # shard 1 follows shard 0's basis
+    # A shard built elsewhere with another codebook (or by the pre-#349 stream).
+    m1 = dict(m1, quantizer=dict(m1["quantizer"], codebook="lloyd-max"))
+    with pytest.raises(ValueError, match="different quantizer.*codebook"):
+        ShardedIndex.finalize_manifest(out, [m0, m1])
+
+
+def test_open_refuses_a_manifest_with_mixed_quantizers(tmp_path):
+    import json
+
+    corpus = _corpus(1200)
+    sh = ShardedIndex.create(
+        corpus, str(tmp_path / "s"), shard_size=600, output_dim=32, bits=4
+    )
+    path = os.path.join(str(tmp_path / "s"), "manifest.json")
+    man = json.load(open(path, encoding="utf-8"))
+    assert all("quantizer" in s for s in man["shards"])
+    man["shards"][1]["quantizer"]["seed"] += 1
+    json.dump(man, open(path, "w", encoding="utf-8"))
+    with pytest.raises(ValueError, match="differs in seed"):
+        ShardedIndex.open(path)
+    del sh
+
+
 def test_sharded_ivf_gpu_build_matches_recall(tmp_path):
     import pytest
 

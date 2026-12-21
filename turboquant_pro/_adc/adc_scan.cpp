@@ -357,6 +357,7 @@ py::tuple search_chunks(py::list chunks, arr<int64_t> ns, arr<int64_t> offsets,
                         arr<int32_t> segs, arr<float> vnorm, arr<float> vrnorm,
                         py::object segw, arr<int32_t> probes, arr<float> biases, int k,
                         bool use_simd) {
+  if (k < 1) throw std::invalid_argument("adc_scan: k must be at least 1");
   const Tables T = tables_of(tables, nsym, segs);
   const int d = T.d;
   if (queries.ndim() != 2 || queries.shape(1) != d)
@@ -433,6 +434,7 @@ py::array_t<uint8_t> pack(arr<uint8_t> codes) {
 // itself uses search_chunks on codes packed once.
 py::tuple search(arr<uint8_t> codes, arr<float> queries, arr<float> cent, arr<float> vnorm,
                  arr<float> vrnorm, arr<float> qbias, int k, bool use_simd) {
+  if (k < 1) throw std::invalid_argument("adc_scan: k must be at least 1");
   auto cb = codes.unchecked<2>();
   const int64_t N = cb.shape(0);
   const int d = (int)cb.shape(1);
@@ -493,6 +495,7 @@ static constexpr int SIMD_MIN = 6;
 py::tuple search_pruned(arr<uint8_t> blocked, int64_t N, arr<float> queries, arr<float> tables,
                         arr<int32_t> nsym, arr<float> vnorm, arr<float> vrnorm,
                         arr<float> qbias, arr<float> freq, int k, int m, float z) {
+  if (k < 1) throw std::invalid_argument("adc_scan: k must be at least 1");
   const int d = (int)tables.shape(0);
   int32_t segs_arr[2] = {0, d};
   arr<int32_t> segs(2, segs_arr);

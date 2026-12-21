@@ -40,10 +40,10 @@ def test_tracing_never_changes_what_a_search_returns(corpus):
     X, index = corpus
     q = X[:7]
     plain = index.search(q, k=5)
-    plain_rr = index.search(q, k=5, rerank=4, originals=X)
+    plain_rr = index.search(q, k=5, rerank=4, originals=X, return_scores=False)
     telemetry.enable()
     traced = index.search(q, k=5)
-    traced_rr = index.search(q, k=5, rerank=4, originals=X)
+    traced_rr = index.search(q, k=5, rerank=4, originals=X, return_scores=False)
     np.testing.assert_array_equal(plain[0], traced[0])
     np.testing.assert_array_equal(plain[1], traced[1])
     np.testing.assert_array_equal(plain_rr, traced_rr)
@@ -53,7 +53,7 @@ def test_trace_documents_validate_and_carry_the_stages(corpus):
     X, index = corpus
     tr = telemetry.enable()
     index.search(X[:3], k=5)
-    out = index.search(X[:3], k=5, rerank=4, originals=X)
+    out = index.search(X[:3], k=5, rerank=4, originals=X, return_scores=False)
     schema = load_schema("query_trace.schema.json")
     docs = tr.traces()
     assert len(docs) == 2
@@ -83,7 +83,7 @@ def test_readings_carry_their_spec_and_unavailable_says_why(corpus):
         if r["value"] is None:
             assert r["unavailable_reason"]
     for _ in range(3):
-        index.search(X[:4], k=5, rerank=2, originals=X)
+        index.search(X[:4], k=5, rerank=2, originals=X, return_scores=False)
     snap = {r["name"]: r for r in tr.snapshot()}
     for r in snap.values():
         jsonschema.validate(r, schema)

@@ -458,3 +458,72 @@ class TestHadamardRotation:
         assert tq.rotation == "qr"
         ce = tq.compress_embedding(_random_embeddings(1, 128, seed=0)[0])
         assert ce.rotation == "qr"
+
+
+# The decoder refuses records it would decode wrongly (issue #348).
+
+
+class TestRecordChecks:
+    def _x(self, d=256):
+        return np.random.default_rng(0).standard_normal(d).astype(np.float32)
+
+    def test_seed_mismatch_is_refused(self):
+        from turboquant_pro import format as tqf
+
+        x = self._x()
+        ce, _ = tqf.unpack(
+            tqf.pack(TurboQuantPGVector(256, 4, seed=7).compress_embedding(x))
+        )
+        assert TurboQuantPGVector(256, 4, seed=7).decompress_embedding(ce).shape == (
+            256,
+        )
+        with pytest.raises(ValueError, match="seed mismatch"):
+            TurboQuantPGVector(256, 4, seed=42).decompress_embedding(ce)
+
+    def test_bits_and_dim_mismatch_are_refused(self):
+        x = self._x()
+        ce = TurboQuantPGVector(256, 4, seed=7).compress_embedding(x)
+        with pytest.raises(ValueError, match="bits=4"):
+            TurboQuantPGVector(256, 2, seed=7).decompress_embedding(ce)
+        with pytest.raises(ValueError, match="dim=256"):
+            TurboQuantPGVector(128, 4, seed=7).decompress_embedding(ce)
+
+    def test_short_codes_are_refused(self):
+        x = self._x()
+        tq = TurboQuantPGVector(256, 3, seed=42)
+        ce = tq.compress_embedding(x)
+        ce.packed_bytes = ce.packed_bytes[:-3]
+        with pytest.raises(ValueError, match="code bytes"):
+            tq.decompress_embedding(ce)
+
+    def test_bytea_round_trip_for_hadamard_and_another_seed(self):
+        x = self._x()
+        for tq in (
+            TurboQuantPGVector(256, 3, rotation="hadamard"),
+            TurboQuantPGVector(256, 3, seed=7),
+        ):
+            row = tq.compress_embedding(x).to_pgbytea()
+            back = CompressedEmbedding.from_pgbytea(
+                row, 256, 3, seed=tq.seed, rotation=tq.rotation, codebook=tq.codebook
+            )
+            np.testing.assert_array_equal(
+                tq.decompress_embedding(back),
+                tq.decompress_embedding(tq.compress_embedding(x)),
+            )
+
+    def test_self_describing_bytea_carries_its_parameters(self):
+        x = self._x()
+        tq = TurboQuantPGVector(256, 3, seed=7, rotation="hadamard")
+        row = tq.compress_embedding(x).to_pgbytea(self_describing=True)
+        assert row[:4] == b"TQE1"
+        back = CompressedEmbedding.from_pgbytea(row, 256, 3)
+        assert (back.seed, back.rotation) == (7, "hadamard")
+        with pytest.raises(ValueError, match="seed mismatch"):
+            TurboQuantPGVector(
+                256, 3, seed=42, rotation="hadamard"
+            ).decompress_embedding(back)
+
+    def test_compact_row_of_the_wrong_length_is_refused(self):
+        row = TurboQuantPGVector(256, 3).compress_embedding(self._x()).to_pgbytea()
+        with pytest.raises(ValueError, match="bytea row is"):
+            CompressedEmbedding.from_pgbytea(row, 256, 4)

@@ -54,6 +54,14 @@ jobs:
         # recall claim on a hermetic bundled subset (numpy + core only).
         # tests/test_claims_ledger.py: CLAIMS.md and claims.yaml must agree on
         # every claim id and status.
+      # The README's first command, verbatim from a fresh shell in the clone: a
+      # test that calls replay internally passed while the README's own command
+      # line failed (issue #373).
+      - name: README first command
+        run: |
+          cmd=$(grep -m1 '^tqp replay' README.md | sed 's/ *#.*//')
+          echo "running: $cmd"
+          $cmd
 
   # The console's terminal client (go/tqp-console) and the two-process terminal
   # UI end to end: every job-control path (Ctrl-C, Ctrl-Z/fg, bg, a stop and

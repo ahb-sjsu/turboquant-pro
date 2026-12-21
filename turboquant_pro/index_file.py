@@ -43,6 +43,8 @@ import struct
 import zlib
 from dataclasses import dataclass
 
+from ._atomic import atomic_open
+
 MAGIC = b"TQIX"
 
 # magic, version, n_sections, reserved
@@ -84,8 +86,9 @@ def write_container(
     ``magic`` names the format the container holds: ``TQIX`` for an index, ``TQPW``
     for packed weights (:mod:`turboquant_pro.packed_weights`); the layout is the same.
 
-    Duplicate section names are rejected. The write goes to ``path + ".tmp"``
-    and is ``os.replace``d into place so readers never observe a partial file.
+    Duplicate section names are rejected. The write goes to a uniquely named
+    temporary file beside ``path``, is fsynced and ``os.replace``d into place
+    (:mod:`turboquant_pro._atomic`), so readers never observe a partial file.
     """
     if not 0 <= version <= 0xFFFF:
         raise ValueError(f"version {version} out of uint16 range")
@@ -106,14 +109,10 @@ def write_container(
         payload += data
         offset += len(data)
 
-    tmp = path + ".tmp"
-    with open(tmp, "wb") as f:
+    with atomic_open(path, "wb") as f:
         f.write(_FIXED.pack(magic, version, n, 0))
         f.write(directory)
         f.write(payload)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
 
 
 def read_directory(path: str, magic: bytes = MAGIC) -> tuple[int, list[SectionRef]]:
@@ -146,7 +145,63 @@ def read_directory(path: str, magic: bytes = MAGIC) -> tuple[int, list[SectionRe
             raise IndexCorruptionError(f"duplicate section name {name!r}")
         seen.add(name)
         refs.append(SectionRef(name, off, length, crc))
+    _check_layout(refs, _FIXED.size + n * _ENTRY.size, os.path.getsize(path))
     return version, refs
+
+
+def _check_layout(refs: list[SectionRef], header_size: int, file_size: int) -> None:
+    """Every section lies after the directory, inside the file, and apart from
+    every other. A writer never produces anything else; a reader that trusted a
+    hostile directory could be told to read one region thousands of times
+    (issue #367) or to map past the end of the file."""
+    prev_end, prev_name = header_size, "the section directory"
+    for ref in sorted(refs, key=lambda r: (r.offset, r.length)):
+        if ref.offset < prev_end:
+            raise IndexCorruptionError(
+                f"section {ref.name!r} at offset {ref.offset} overlaps {prev_name}"
+            )
+        end = ref.offset + ref.length
+        if end > file_size:
+            raise IndexCorruptionError(
+                f"section {ref.name!r} runs past end of file "
+                f"({end} > {file_size}) — truncated"
+            )
+        prev_end, prev_name = end, f"section {ref.name!r}"
+
+
+def verify_sections(
+    path: str,
+    names: list[str] | None = None,
+    magic: bytes = MAGIC,
+    chunk: int = 16 << 20,
+) -> list[str]:
+    """Check the CRC32 of each named section (all when ``names`` is None),
+    reading in ``chunk``-byte pieces so a large section is never held in RAM.
+    Returns the names checked; raises :class:`IndexCorruptionError` on the
+    first mismatch."""
+    _, refs = read_directory(path, magic)
+    want = None if names is None else set(names)
+    done = []
+    with open(path, "rb") as f:
+        for ref in refs:
+            if want is not None and ref.name not in want:
+                continue
+            f.seek(ref.offset)
+            crc, left = 0, ref.length
+            while left:
+                blob = f.read(min(chunk, left))
+                if not blob:
+                    raise IndexCorruptionError(
+                        f"section {ref.name!r} runs past end of file — truncated"
+                    )
+                crc = zlib.crc32(blob, crc)
+                left -= len(blob)
+            if (crc & 0xFFFFFFFF) != ref.crc32:
+                raise IndexCorruptionError(
+                    f"CRC mismatch in section {ref.name!r} — the index is corrupt"
+                )
+            done.append(ref.name)
+    return done
 
 
 def read_container(path: str, magic: bytes = MAGIC) -> tuple[int, dict[str, bytes]]:

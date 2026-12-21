@@ -135,3 +135,22 @@ class TestKVBackend:
     def test_supports_async(self) -> None:
         backend = TurboQuantKVBackend()
         assert backend.supports_async() is False
+
+
+def test_store_block_keeps_every_token_of_multi_token_blocks():
+    # 10 blocks of 16 tokens came back as 70 tokens: append counted a block as
+    # one token and later flushes sliced it to one (issue #361).
+    import numpy as np
+
+    from turboquant_pro.vllm_plugin import TurboQuantKVBackend
+
+    b = TurboQuantKVBackend(bits=4, hot_window=4)
+    b.initialize(1, 2, 64)
+    rng = np.random.default_rng(0)
+    blocks = [rng.standard_normal((1, 2, 16, 64)).astype(np.float32) for _ in range(10)]
+    for k in blocks:
+        b.store_block(0, k, k)
+    keys, values = b.load_block(0)
+    assert keys.shape == values.shape == (1, 2, 160, 64)
+    # The newest tokens are still in the hot window, exact.
+    np.testing.assert_array_equal(keys[:, :, -4:, :], blocks[-1][:, :, -4:, :])

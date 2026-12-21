@@ -426,9 +426,13 @@ def run_canonical(
         index = ADCIndex(pca.with_quantizer(bits=bits)).add(C)
         bt = time.perf_counter() - t
         i1, _ = index.search(Q, k=100)
-        ir = index.search(Q, k=10, rerank=oversample, originals=C)
+        ir = index.search(Q, k=10, rerank=oversample, originals=C, return_scores=False)
         q1 = bench(lambda: index.search(Q, k=10))
-        qr = bench(lambda: index.search(Q, k=10, rerank=oversample, originals=C))
+        qr = bench(
+            lambda: index.search(
+                Q, k=10, rerank=oversample, originals=C, return_scores=False
+            )
+        )
         add(
             f"ADCIndex({out_dim}d, {bits}b)",
             _tq_bytes(out_dim, bits),

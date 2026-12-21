@@ -78,10 +78,10 @@ def test_connector_save_then_scheduler_match_then_finish_evicts():
     meta = types.SimpleNamespace(request_id="req-7")
     conn.save_kv_layer("layer.3", kv_layer, meta)
     req = types.SimpleNamespace(request_id="req-7")
-    extra, pending = conn.get_num_new_matched_tokens(req, num_computed_tokens=8)
-    assert (extra, pending) == (24, False)
-    extra, _ = conn.get_num_new_matched_tokens(req, num_computed_tokens=40)
-    assert extra == 0  # never negative
+    # The store holds the tokens, but the scheduler is offered none: the
+    # connector cannot load them into vLLM's paged cache yet (issue #360).
+    assert conn.store.matched_tokens("req-7") == 32
+    assert conn.get_num_new_matched_tokens(req, num_computed_tokens=8) == (0, False)
     conn.get_finished({"req-7"})
     assert conn.store.matched_tokens("req-7") == 0
 
@@ -124,3 +124,22 @@ def test_register_without_vllm_returns_false():
         if m.startswith("vllm"):
             pytest.skip("real vLLM present; skip the absence path")
     assert register() is False
+
+
+def test_paged_or_unattributed_saves_store_nothing():
+    """The red-team repro: vLLM's paged layout with a slot_mapping and no
+    request id was stored under "_" with heads and tokens swapped (#360)."""
+    conn = TurboQuantKVConnector(vllm_config=None, role="worker")
+    paged = (
+        np.random.default_rng(0).standard_normal((2, 64, 16, 8, 128)).astype(np.float32)
+    )
+    meta = types.SimpleNamespace(slot_mapping=np.arange(32))
+    conn.save_kv_layer("model.layers.0.self_attn.attn", paged, meta)
+    conn.save_kv_layer("model.layers.0.self_attn.attn", paged, None)
+    conn.save_kv_layer(
+        "l0", paged, types.SimpleNamespace(request_id="r1", slot_mapping=np.arange(4))
+    )
+    assert conn.store.stats()["records"] == 0
+    assert conn.store.metrics.to_dict()["saves_skipped"] == 3
+    req = types.SimpleNamespace(request_id="_")
+    assert conn.get_num_new_matched_tokens(req, 0) == (0, False)

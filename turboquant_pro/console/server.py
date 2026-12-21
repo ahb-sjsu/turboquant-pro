@@ -84,6 +84,10 @@ class Workload(threading.Thread):
         # kept at build, else reconstructions). Passing ``originals=`` to them
         # raised TypeError on every query.
         self.takes_originals = _accepts(index.search, "originals")
+        # ADCIndex.search returns ids only with rerank unless asked for scores.
+        self._rs = (
+            {"return_scores": True} if _accepts(index.search, "return_scores") else {}
+        )
         self.row = 0
         self.errors = 0
         self.last_error: str | None = None
@@ -112,7 +116,9 @@ class Workload(threading.Thread):
         elif not self.takes_originals:
             self.index.search(q, k=self.k, rerank=self.rerank)
         elif self.originals is not None:
-            self.index.search(q, k=self.k, rerank=self.rerank, originals=self.originals)
+            self.index.search(
+                q, k=self.k, rerank=self.rerank, originals=self.originals, **self._rs
+            )
         else:
             self.index.search(q, k=self.k)
 

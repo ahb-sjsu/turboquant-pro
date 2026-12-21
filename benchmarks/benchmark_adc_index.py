@@ -60,7 +60,7 @@ def main():
     )
 
     i1, _ = index.search(Q, k=10)
-    ir = index.search(Q, k=10, rerank=5, originals=C)
+    ir = index.search(Q, k=10, rerank=5, originals=C, return_scores=False)
     print(
         f"recall@10  single={recall(gt, i1, 10):.4f}  +rerank={recall(gt, ir, 10):.4f}",
         flush=True,

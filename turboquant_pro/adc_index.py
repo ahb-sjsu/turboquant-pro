@@ -15,7 +15,9 @@ Example
     index = ADCIndex(pca.with_quantizer(bits=3)).add(corpus)
     mips = ADCIndex(pca.with_quantizer(bits=3), metric="inner_product").add(corpus)
     idx, scores = index.search(queries, k=10)          # fast, compressed
-    idx = index.search(queries, k=10, rerank=5, originals=corpus)  # exact rerank
+    ids, scores = index.search(
+        queries, k=10, rerank=5, originals=corpus, return_scores=True
+    )
 
 The math: for a query ``q`` and a stored vector reconstructed to the original
 space ``recon = inverse_transform(norm * unrotate(cent[codes]))``,
@@ -36,11 +38,12 @@ an ``(N, d)`` uint8 array for the paths that reconstruct or gather rows.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
 
-from . import _adc
+from . import _adc, _args
 from . import scorer as _scorer
 from .metrics import COSINE, INNER_PRODUCT, L2, check_metric, exact_scores
 from .packed_codes import BlockedCodes, PackedCodes
@@ -437,6 +440,11 @@ class ADCIndex:
         return self._coder.d
 
     @property
+    def input_dim(self) -> int:
+        """Width of the vectors the index takes, before projection."""
+        return int(self._comp.shape[1])
+
+    @property
     def stored_bytes_per_row(self) -> int:
         """Bytes a stored row costs on disk: packed codes, one float32 norm, and for
         a segmented pipeline one byte of energy fraction per segment. The
@@ -519,6 +527,27 @@ class ADCIndex:
             self._segw_parts.append(np.ascontiguousarray(segw, dtype=np.float32))
         self._freq_key = None
         return self
+
+    def merge_small_chunks(self) -> None:
+        """Fuse trailing chunks the way a binary counter carries: while the last
+        chunk holds at least half as many rows as the one before it, and both are
+        in-RAM codes of the same kind, merge them. Row positions do not change.
+
+        Each :meth:`add` makes one chunk (padded to the kernel's 32-row block),
+        so many small adds otherwise leave many small chunks; this keeps the
+        count logarithmic in the rows and copies each row O(log n) times. Only
+        a flat index should call it: an IVF index's chunks are its cells.
+        """
+        while len(self._chunks) >= 2:
+            a, b = self._chunks[-2], self._chunks[-1]
+            same_kind = (a.scannable and b.scannable) or (
+                type(a.codes) is np.ndarray and type(b.codes) is np.ndarray
+            )
+            if not same_kind or 2 * b.n < a.n:
+                break
+            codes = np.concatenate([np.asarray(a.codes), np.asarray(b.codes)])
+            self._chunks[-2:] = [self._store(codes)]
+        self._freq_key = None
 
     def _recon_inverse_norm(self, cc: np.ndarray, cnorm: np.ndarray) -> np.ndarray:
         """``1 / ||recon||`` per row from the rotated reconstruction ``cc`` of its
@@ -694,8 +723,14 @@ class ADCIndex:
         originals: np.ndarray | None = None,
         prune: tuple[float, float] | None = None,
         mode: str | None = None,
+        return_scores: bool | None = None,
     ):
         """Return ``(indices, scores)`` for the top-``k`` matches per query.
+
+        ``k`` must be a positive integer and ``queries`` one vector or an
+        ``(n, input_dim)`` batch of finite values. The result has ``k`` columns;
+        where the index holds fewer than ``k`` rows the missing slots are id
+        ``-1`` with score ``NaN`` (see :mod:`turboquant_pro._args`).
 
         ``mode="exact"`` scores with the numpy reference; ``mode="fast"`` (the
         default) with the compiled kernel where it can scan this index. The
@@ -705,7 +740,15 @@ class ADCIndex:
         If ``rerank > 0`` and ``originals`` (the fp32 corpus) is given, the top
         ``k * rerank`` ADC candidates are rescored exactly in the index's metric
         (:func:`turboquant_pro.metrics.exact_scores`) and the best ``k`` returned
-        (indices only).
+        with their exact scores. ``originals`` must have one row per indexed
+        vector, in the order they were added; only the candidate rows are read
+        and cast to float32, so a memory-mapped corpus is not copied whole.
+        ``rerank > 0`` without ``originals`` raises.
+
+        With rerank the call has returned indices only. That form is deprecated:
+        pass ``return_scores=True`` to get ``(indices, exact_scores)`` like every
+        other search (the default from a future release), or
+        ``return_scores=False`` to keep indices only without the warning.
 
         ``prune=(prefix_fraction, z)`` (experimental) uses the compiled two-pass
         scan: it sums the first ``prefix_fraction`` of the dims for every vector,
@@ -722,6 +765,16 @@ class ADCIndex:
         """
         if not self._chunks:
             raise RuntimeError("index is empty; call add() first")
+        k = _args.check_k(k)
+        rerank = _args.check_rerank(rerank)
+        queries = _args.as_queries(queries, self.input_dim)
+        if rerank and originals is None:
+            raise ValueError(
+                "rerank > 0 needs originals: the float32 corpus, one row per "
+                "indexed vector in the order they were added"
+            )
+        if originals is not None and rerank:
+            originals = self._check_originals(originals)
         mode = _scorer.resolve_mode(mode, False)
         tr = _trace.begin(
             "ADCIndex.search",
@@ -796,20 +849,28 @@ class ADCIndex:
         if tr:
             tr.set(scan_path=path, scorer=self.last_scorer)
             tr.lap("scan", candidates=int(kk), rows=int(self.size))
-        if rerank and originals is not None:
-            if not tr:
-                return self._rerank(idx, queries, originals, k)
-            out, first_exact = self._rerank(
-                idx, queries, originals, k, first_scores=True
-            )
-            tr.lap("rerank", candidates=int(kk))
-            tr.results(idx, sc, out, first_exact, k=k)
-            tr.finish()
-            return out
+        if rerank:
+            out, out_sc = self._rerank(idx, queries, originals, k)
+            if tr:
+                tr.lap("rerank", candidates=int(kk))
+                first = out_sc[0][out[0] >= 0].tolist() if len(out) else []
+                tr.results(idx, sc, out, first, k=k)
+                tr.finish()
+            if return_scores is None:
+                warnings.warn(
+                    "ADCIndex.search with rerank returns indices only; a future "
+                    "release returns (indices, scores) like every other search. "
+                    "Pass return_scores=True for that form now, or "
+                    "return_scores=False to keep indices only.",
+                    FutureWarning,
+                    stacklevel=2,
+                )
+            return (out, out_sc) if return_scores else out
+        idx, sc = _args.pad_results(idx, sc, k)
         if tr:
-            tr.results(idx[:, :k], sc[:, :k], k=k)
+            tr.results(idx, sc, k=k)
             tr.finish()
-        return idx[:, :k], sc[:, :k]
+        return idx, sc
 
     def _trace_identity(self) -> dict:
         """What a trace needs to name the index it ran against (no payload)."""
@@ -906,23 +967,37 @@ class ADCIndex:
             np.take_along_axis(best_sc, order, axis=1),
         )
 
-    def _rerank(self, cand, queries, originals, k, first_scores: bool = False):
+    def _check_originals(self, originals):
+        """``originals`` as an array of one row per indexed vector, without a copy.
+
+        A corpus of another length or width cannot be in index order, and
+        reranking against it would rescore the wrong vectors without an error
+        (issue #351)."""
+        o = originals if hasattr(originals, "shape") else np.asarray(originals)
+        if o.ndim != 2 or o.shape[0] != self.size or o.shape[1] != self.input_dim:
+            raise ValueError(
+                f"originals has shape {tuple(o.shape)}; rerank needs "
+                f"({self.size}, {self.input_dim}): one row per indexed vector, "
+                "in the order they were added"
+            )
+        return o
+
+    def _rerank(self, cand, queries, originals, k):
         """Reorder each query's candidates by the exact score in this index's
-        metric. A raw dot product would be the inner-product order under every
+        metric and return ``(ids, scores)`` of ``k`` columns (``-1``/``NaN``
+        pads). A raw dot product would be the inner-product order under every
         metric, which reorders a cosine or l2 index whose rows are not unit.
-        ``first_scores`` also returns the first query's exact top-k scores (the
-        query trace keeps them; the public return stays ids only)."""
+        Only the candidate rows of ``originals`` are read and cast."""
         q = np.asarray(queries, dtype=np.float32)
-        originals = np.asarray(originals, dtype=np.float32)
         out = np.full((len(q), k), -1, dtype=np.int64)
-        first = []
+        out_sc = np.full((len(q), k), np.nan, dtype=np.float32)
         for i in range(len(q)):
             c = cand[i][cand[i] >= 0]
             if len(c) == 0:
                 continue
-            s = exact_scores(q[i : i + 1], originals[c], self._metric)[0]
+            rows = np.asarray(originals[c], dtype=np.float32)
+            s = exact_scores(q[i : i + 1], rows, self._metric)[0]
             order = np.argsort(-s, kind="stable")[:k]
             out[i, : len(order)] = c[order]
-            if i == 0:
-                first = s[order].tolist()
-        return (out, first) if first_scores else out
+            out_sc[i, : len(order)] = s[order]
+        return out, out_sc

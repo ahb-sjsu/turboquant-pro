@@ -38,6 +38,7 @@ class ConnectorMetrics:
         self._lock = threading.Lock()
         self._c: dict[str, float] = {
             "saves": 0,
+            "saves_skipped": 0,  # paged layout or no request id (issue #360)
             "loads": 0,
             "hits": 0,
             "evictions": 0,

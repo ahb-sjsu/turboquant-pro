@@ -147,7 +147,9 @@ def main():
         "zscored ((score-mu)/s)": top10((cand_scores - mu_i[cand_idx]) / s_i[cand_idx]),
     }
     # rerank>0 returns indices only (see ADCIndex.search docstring)
-    rr_idx = idx.search(queries, k=K, rerank=OVERSAMPLE, originals=corpus)
+    rr_idx = idx.search(
+        queries, k=K, rerank=OVERSAMPLE, originals=corpus, return_scores=False
+    )
     variants[f"+rerank x{OVERSAMPLE} (exact)"] = rr_idx
 
     rows = []

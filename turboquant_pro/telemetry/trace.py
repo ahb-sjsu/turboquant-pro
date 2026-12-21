@@ -23,7 +23,7 @@ Usage::
 
     from turboquant_pro import telemetry
     tracer = telemetry.enable(rate=1.0)
-    index.search(queries, k=10, rerank=5, originals=corpus)
+    index.search(queries, k=10, rerank=5, originals=corpus, return_scores=True)
     tracer.traces()[-1]          # a turboquant-pro/query-trace document
     tracer.snapshot()            # metric readings, each with unit, window and kind
 """

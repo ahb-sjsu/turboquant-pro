@@ -53,7 +53,7 @@ def run_tqp(DB, Q, gt, pca_dim, bits, train):
     idx = ADCIndex(pca.with_quantizer(bits=bits)).add(DB)
     ids, _ = idx.search(Q, k=10)
     sp = recall(gt, ids)
-    rr = recall(gt, idx.search(Q, k=10, rerank=5, originals=DB))
+    rr = recall(gt, idx.search(Q, k=10, rerank=5, originals=DB, return_scores=False))
     print(
         f"  tq-pro  PCA{pca_dim} {bits}b  {tqp_bytes(pca_dim, bits):3d} B/vec"
         f"   single-pass={sp:.4f}   +5x rerank={rr:.4f}"

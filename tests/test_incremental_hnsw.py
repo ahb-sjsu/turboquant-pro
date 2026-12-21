@@ -173,16 +173,12 @@ class TestIncrementalHNSW:
     def test_search_after_incremental(
         self, tq: TurboQuantPGVector, tmp_path: object
     ) -> None:
-        """Search quality after incremental persist + reload is reasonable.
+        """An incremental persist + reload keeps the graph it had in memory.
 
-        A full save() followed by open() preserves exact graph quality
-        because all neighbor lists are written.  The incremental append
-        path only writes *new* nodes, so backward edges on previously
-        saved nodes are stale on disk.  This test verifies that:
-
-        1. A full-save round-trip preserves recall against brute force.
-        2. An incremental round-trip still achieves reasonable recall
-           (> 0.40 against brute force).
+        append() used to write only new nodes, so the backward edges that
+        inserts add to saved nodes were lost on disk and new nodes became
+        unreachable after a reopen (issue #346). It now rewrites the changed
+        nodes, so the reloaded graph equals the in-memory one exactly.
         """
         rng = np.random.default_rng(42)
         corpus = rng.standard_normal((200, 64)).astype(np.float32)
@@ -237,8 +233,45 @@ class TestIncrementalHNSW:
             avg_recall_full > 0.60
         ), f"Full-save recall ({avg_recall_full:.3f}) too low"
 
-        # Incremental round-trip loses backward edges on existing nodes
-        # but should still achieve usable recall.
+        # The reloaded incremental graph is the in-memory graph, edge for edge.
         assert (
-            avg_recall_inc > 0.40
+            avg_recall_inc > 0.60
         ), f"Incremental recall ({avg_recall_inc:.3f}) too low"
+
+        # (The codec stores each list sorted by id, distances as float32.)
+        def edges(n):
+            return [sorted(i for i, _ in layer) for layer in n.neighbors]
+
+        for nid, node in inc_index._nodes.items():
+            assert edges(inc_reloaded._nodes[nid]) == edges(node), nid
+
+
+def test_new_nodes_are_reachable_after_sync_and_reopen(tmp_path):
+    """The red-team repro: 2,000 nodes saved, 2,000 inserted after a reopen,
+    sync(), reopen. New nodes were found 100% in memory and 0% after."""
+    rng = np.random.default_rng(0)
+    X = rng.standard_normal((1200, 64)).astype(np.float32)
+    tq = TurboQuantPGVector(dim=64, bits=3, seed=42)
+    h = CompressedHNSW(tq, M=8, ef_construction=60)
+    for i in range(600):
+        h.insert(i, X[i])
+    path = str(tmp_path / "a.tqhnsw")
+    h.save(path)
+    h = CompressedHNSW.open(path, tq)
+    for i in range(600, 1200):
+        h.insert(i, X[i])
+
+    def hit(ix):
+        return np.mean(
+            [ix.search(X[r], k=1, rerank=True)[0][0] == r for r in range(600, 700)]
+        )
+
+    before = hit(h)
+    h.sync()
+    after = hit(CompressedHNSW.open(path, tq))
+    assert before > 0.9 and after == before
+
+
+def test_m_below_two_is_refused():
+    with pytest.raises(ValueError, match="M must be at least 2"):
+        CompressedHNSW(TurboQuantPGVector(dim=16, bits=3), M=1)

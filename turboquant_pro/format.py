@@ -141,6 +141,13 @@ def pack(ce: CompressedEmbedding, seed: int | None = None) -> bytes:
         raise ValueError(f"unknown rotation {rotation!r}")
     codebook = getattr(ce, "codebook", "legacy")
     if codebook not in _CODEBOOK_CODE:
+        if str(codebook).startswith("learned:"):
+            raise ValueError(
+                f"codebook {codebook!r} is a learned table, which TQE1 cannot "
+                "store; a reader would decode the record with another table. "
+                "Keep learned-codebook records in memory, or use the "
+                "'lloyd-max' codebook, which TQE1 names."
+            )
         raise ValueError(f"unknown codebook {codebook!r}")
     if codebook != "legacy":
         return (

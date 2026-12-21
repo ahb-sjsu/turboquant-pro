@@ -521,3 +521,64 @@ def test_cosine_unchanged_by_the_l2_refactor(tmp_path):
     blocked, sc_b = idx.search(corpus[:20], k=10, block=256)
     np.testing.assert_array_equal(got, blocked)
     np.testing.assert_allclose(sc, sc_b, rtol=1e-5, atol=1e-6)
+
+
+# add(): ids are distinct, non-negative integers; small adds stay cheap (issue #352).
+
+
+def _ix(n=500, d=24):
+    X = np.random.default_rng(5).standard_normal((n, d)).astype(np.float32)
+    return X, TQEIndex.create(X, output_dim=12, bits=4)
+
+
+def test_add_refuses_ids_repeated_within_one_batch():
+    X, idx = _ix()
+    with pytest.raises(ValueError, match="repeat within the batch: \\[7777\\]"):
+        idx.add(X[:2], ids=np.array([7777, 7777]))
+    assert idx.n_rows == 500 and 7777 not in idx._id_pos
+
+
+def test_add_refuses_negative_and_fractional_ids():
+    X, idx = _ix()
+    with pytest.raises(ValueError, match="non-negative"):
+        idx.add(X[:1], ids=np.array([-1]))
+    with pytest.raises(ValueError, match="integers"):
+        idx.add(X[:1], ids=np.array([1.5]))
+    with pytest.raises(ValueError, match="NaN"):
+        idx.add(np.full((1, 24), np.nan, np.float32))
+
+
+def test_delete_after_add_removes_the_id():
+    X, idx = _ix()
+    new = idx.add(X[:3], ids=np.array([9001, 9002, 9003]))
+    assert idx.delete([9002]) == 1
+    ids, _ = idx.search(X[:3], k=10)
+    assert 9002 not in ids
+    assert set(new.tolist()) - {9002} <= set(ids.ravel().tolist())
+
+
+def test_many_small_adds_keep_few_chunks_and_correct_ids():
+    X, idx = _ix(n=64)
+    rng = np.random.default_rng(6)
+    extra = rng.standard_normal((600, 24)).astype(np.float32)
+    for i in range(600):
+        idx.add(extra[i : i + 1])
+    assert idx.n_rows == 664
+    assert len(idx._adc._chunks) <= 12  # logarithmic, not one per add
+    assert idx._id_pos == {int(v): p for p, v in enumerate(idx._ids)}
+    ids, _ = idx.search(extra[[5, 300, 599]], k=1, rerank=4)
+    np.testing.assert_array_equal(ids[:, 0], [64 + 5, 64 + 300, 64 + 599])
+    np.testing.assert_array_equal(idx._originals[64:], extra)
+
+
+def test_small_adds_survive_save_and_reopen(tmp_path):
+    X, idx = _ix(n=64)
+    for i in range(50):
+        idx.add(X[i : i + 1] + 1.0)
+    path = str(tmp_path / "a.tqe")
+    idx.save(path)
+    back = TQEIndex.open(path)
+    np.testing.assert_array_equal(back._ids, idx._ids)
+    a = idx.search(X[:5] + 1.0, k=3)[0]
+    b = back.search(X[:5] + 1.0, k=3)[0]
+    np.testing.assert_array_equal(a, b)

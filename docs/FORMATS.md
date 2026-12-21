@@ -53,6 +53,23 @@ v1 (20-byte header)                       v2 adds one byte:
 - **Forward compat:** readers reject an unknown `version` and may ignore trailing
   bytes after `codes` within a record.
 
+### Compact rows: pgvector `bytea` and the NATS wire
+
+Two places store a record without TQE1's header, to save its bytes. Neither
+names the seed, rotation or codebook, so **both ends must agree on them out of
+band**; a reader with other parameters would decode garbage, which is why the
+decoder now refuses a record whose dimension, bit width, seed, rotation,
+codebook or code length differs from its own (issue #348).
+
+- **pgvector `bytea`** (`CompressedEmbedding.to_pgbytea`): `[float32 norm][codes]`,
+  little-endian, codes packed as in TQE1. `from_pgbytea(data, dim, bits, seed=,
+  rotation=, codebook=)` takes the writer's parameters and checks the row's
+  length against `dim` and `bits`. `to_pgbytea(self_describing=True)` stores a
+  full TQE1 record instead, and `from_pgbytea` reads either.
+- **NATS wire** (`turboquant_pro.nats_codec`): `[u8 version=1][u8 bits][u16 dim]
+  [f32 norm][codes]`. The codec on each side is built with the same seed,
+  rotation and codebook.
+
 ## 2. TQIX — the persisted index container
 
 The whole `TQEIndex` on disk: a versioned directory of CRC-checked byte sections.
@@ -72,6 +89,16 @@ header (12 bytes)                         directory: n_sections × 56 bytes
 - **Corruption is detected, never silent:** every section carries a CRC32;
   `read_container` raises `IndexCorruptionError` on any mismatch or truncation. A
   single-byte-flip fuzzer guards the invariant "detected, or byte-identical."
+  A **memory-mapped** open (`TQEIndex.open(path, mmap=True)`, the default for
+  sharded indexes, DuckDB and the console) checks the small sections' CRCs, the
+  layout and that every mapped array's declared shape fills its section, but does
+  not read the large sections, so a flipped byte inside them is not seen. Pass
+  `verify=True` (also on `ShardedIndex.open`) to check their CRCs at open with one
+  streaming read, or run `tqp index verify PATH`.
+- **Sections lie apart and inside the file:** every section starts after the
+  directory, ends within the file and overlaps no other. A reader rejects any
+  other layout before reading a payload, so a hostile directory cannot make it
+  read one region many times over.
 - **Reader rules for the directory:** a section name is UTF-8, at most 32 bytes,
   null-padded, and unique. A reader rejects a file whose directory repeats a name
   or holds a name that is not UTF-8 (`IndexCorruptionError`), rather than letting

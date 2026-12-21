@@ -3999,6 +3999,19 @@ def _cmd_index_info(args: argparse.Namespace) -> int:
     return 0 if _emit_doc(info, args.out, args.format, summary) else 2
 
 
+def _cmd_index_verify(args: argparse.Namespace) -> int:
+    """Check every section's CRC32 and the layout, reading in chunks."""
+    from .index_file import IndexCorruptionError, verify_sections
+
+    try:
+        names = verify_sections(args.index)
+    except IndexCorruptionError as e:
+        print(f"CORRUPT {args.index}: {e}")
+        return 1
+    print(f"ok {args.index}: {len(names)} sections, every CRC matches")
+    return 0
+
+
 def _add_index_parser(sub: argparse._SubParsersAction) -> None:
     # index (nested) — production vector-index lifecycle
     ix = sub.add_parser("index", help="persisted vector-index lifecycle (TQE)")
@@ -4126,6 +4139,13 @@ def _add_index_parser(sub: argparse._SubParsersAction) -> None:
     iinf.add_argument("--out", help="write info.json here")
     iinf.add_argument("--format", choices=["json", "text"], default="json")
     iinf.set_defaults(func=_cmd_index_info)
+
+    ivf_ = ixsub.add_parser(
+        "verify",
+        help="check every section's CRC (a memory-mapped open does not)",
+    )
+    ivf_.add_argument("index", help="index path")
+    ivf_.set_defaults(func=_cmd_index_verify)
 
 
 def _load_labels(path: str) -> list[str]:

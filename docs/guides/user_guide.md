@@ -28,7 +28,9 @@ pipe = pca.with_quantizer(bits=3)      # ~10x smaller
 index = ADCIndex(pipe).add(corpus)
 
 ids, scores = index.search(queries, k=10)                       # fast, compressed
-ids = index.search(queries, k=10, rerank=10, originals=corpus)  # exact rerank -> high recall
+ids, scores = index.search(
+    queries, k=10, rerank=10, originals=corpus, return_scores=True
+)  # exact rerank -> high recall, with exact scores
 ```
 
 **Acceptance, not vibes.** Before you ship, certify that the compression preserves

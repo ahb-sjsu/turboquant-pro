@@ -30,6 +30,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from . import _args, _atomic
 from . import scorer as _scorer
 from .adc_index import _normalize, score_block
 from .index import TQEIndex
@@ -72,11 +73,44 @@ class ShardRef:
     id_max: int
 
 
+def _check_shard_path(root: str, path: str) -> None:
+    """A manifest's shard path is relative and stays inside the index directory.
+    An absolute path or ``..`` would let a manifest point reads, and the IVF
+    build's sidecar writes and deletes, outside it (issue #369)."""
+    if not isinstance(path, str) or not path or os.path.isabs(path):
+        raise ValueError(f"shard path {path!r} must be relative to the index directory")
+    full = os.path.realpath(os.path.join(root, path))
+    if os.path.commonpath([full, os.path.realpath(root)]) != os.path.realpath(root):
+        raise ValueError(f"shard path {path!r} leaves the index directory")
+
+
+def _check_same_quantizer(metas: list[dict]) -> None:
+    """Refuse shards built with different quantizers (issue #349): their scores
+    are not comparable, so a merged top-k would be silently wrong. Shards from
+    before the fingerprint was recorded carry none and are not checked."""
+    seen = [(m.get("path"), m["quantizer"]) for m in metas if m.get("quantizer")]
+    if not seen:
+        return
+    first_path, first = seen[0]
+    for path, q in seen[1:]:
+        if q != first:
+            diff = sorted(k for k in set(q) | set(first) if q.get(k) != first.get(k))
+            raise ValueError(
+                f"shard {path} was built with a different quantizer than "
+                f"{first_path} (differs in {', '.join(diff)}); "
+                "rebuild it from the same basis"
+            )
+
+
 class ShardedIndex:
     """A fan-out search index over many single-basis TQIX shards."""
 
     def __init__(
-        self, manifest_path: str, mmap: bool = True, max_open_shards: int = 128
+        self,
+        manifest_path: str,
+        mmap: bool = True,
+        max_open_shards: int = 128,
+        verify: bool = False,
     ):
         with open(manifest_path, encoding="utf-8") as f:
             manifest = json.load(f)
@@ -94,8 +128,15 @@ class ShardedIndex:
         # subset occupies, because the occupancy table stays shared/global while
         # self._shards is a subset. Routing indexes the occupancy by global row and
         # scans the matching local shards, keeping self._shards indices in range.
+        _check_same_quantizer(manifest["shards"])
+        for ref in self._shards:
+            _check_shard_path(self._dir, ref.path)
         self._occ_rows = manifest.get("occ_rows") or list(range(len(self._shards)))
         self._mmap = mmap
+        # verify=True checks each memory-mapped shard's CRCs the first time this
+        # object opens it (one streaming read per shard); see TQEIndex.open.
+        self._verify = bool(verify)
+        self._verified: set[int] = set()
         self._manifest_path = os.path.abspath(manifest_path)
         # Bounded cache of open shards. Each mmap-opened shard holds several file
         # descriptors (one per section), so eagerly opening every shard blows past
@@ -214,6 +255,7 @@ class ShardedIndex:
                     "n_rows": idx.n_rows,
                     "id_min": id_min,
                     "id_max": id_min + idx.n_rows - 1,
+                    "quantizer": idx.quantizer_fingerprint(),
                 }
             )
 
@@ -269,8 +311,7 @@ class ShardedIndex:
             "shards": shards,
         }
         manifest_path = os.path.join(out_dir, "manifest.json")
-        with open(manifest_path, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2)
+        _atomic.write_json(manifest_path, manifest, indent=2)
         return cls(manifest_path, mmap=True)
 
     # ------------------------------------------------------------------ #
@@ -352,6 +393,7 @@ class ShardedIndex:
             "n_rows": idx.n_rows,
             "id_min": int(ids.min()) if len(ids) else 0,
             "id_max": int(ids.max()) if len(ids) else -1,
+            "quantizer": idx.quantizer_fingerprint(),
         }
 
     @classmethod
@@ -395,6 +437,7 @@ class ShardedIndex:
             rotation=base._rotation,
             metric=base._metric,
             fit_retained_var=base._fit_retained_var,
+            codebook=base._codebook,
         )
         n = 0
         for blk in blocks:
@@ -420,6 +463,7 @@ class ShardedIndex:
             "n_rows": n,
             "id_min": int(ids_start),
             "id_max": int(ids_start + n - 1),
+            "quantizer": idx.quantizer_fingerprint(),
         }
 
     @classmethod
@@ -435,6 +479,7 @@ class ShardedIndex:
         :meth:`write_shard`) and open the index — the coordinator step of a parallel
         build. Metas may arrive in any order; they are sorted by id."""
         metas = sorted(shard_metas, key=lambda m: m["id_min"])
+        _check_same_quantizer(metas)
         manifest = {
             "schema": MANIFEST_SCHEMA,
             "version": MANIFEST_VERSION,
@@ -449,17 +494,38 @@ class ShardedIndex:
             "shards": metas,
         }
         manifest_path = os.path.join(out_dir, "manifest.json")
-        with open(manifest_path, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2)
+        _atomic.write_json(manifest_path, manifest, indent=2)
         return cls(manifest_path, mmap=True)
 
     @classmethod
     def open(
-        cls, manifest_path: str, mmap: bool = True, max_open_shards: int = 128
+        cls,
+        manifest_path: str,
+        mmap: bool = True,
+        max_open_shards: int = 128,
+        verify: bool = False,
     ) -> ShardedIndex:
         """Open a sharded index from its manifest (shards are opened lazily, at most
-        ``max_open_shards`` held open at once to bound file descriptors)."""
-        return cls(manifest_path, mmap=mmap, max_open_shards=max_open_shards)
+        ``max_open_shards`` held open at once to bound file descriptors).
+
+        Memory-mapped shards are checked for layout and shapes, not CRCs, unless
+        ``verify=True`` (each shard's CRCs on its first open); see
+        :meth:`TQEIndex.open`."""
+        return cls(
+            manifest_path, mmap=mmap, max_open_shards=max_open_shards, verify=verify
+        )
+
+    def _open_shard(self, i: int) -> TQEIndex:
+        """Open shard ``i``, checking its CRCs the first time when ``verify``."""
+        verify = self._verify and self._mmap and i not in self._verified
+        shard = TQEIndex.open(
+            os.path.join(self._dir, self._shards[i].path),
+            mmap=self._mmap,
+            verify=verify,
+        )
+        if verify:
+            self._verified.add(i)
+        return shard
 
     # ------------------------------------------------------------------ #
     # IVF coarse layer (opt-in, additive)                                #
@@ -666,8 +732,8 @@ class ShardedIndex:
             # Two .npy files (not one .npz) so the large member list is memory-mappable
             # at search time — a probe reads only the cell slices it needs, sequential
             # within a cell (inverted-list members are ascending). Offsets are tiny.
-            np.save(base + ".off.npy", offsets)
-            np.save(base + ".memb.npy", members)
+            _atomic.save_npy(base + ".off.npy", offsets)
+            _atomic.save_npy(base + ".memb.npy", members)
             # Release this shard's memmaps before moving to the next one. The
             # FIFO cache would otherwise keep up to 128 shards mapped through
             # a linear pass that never returns to them, and mapped file pages
@@ -683,13 +749,10 @@ class ShardedIndex:
             # shards reloads the global maxima instead of under-accumulating radius from
             # the re-assigned shards alone — the skipped shards' radii live only here,
             # and a resume of a plain (resume=False) build would otherwise mis-prune.
-            tmp = radius_ckpt + ".tmp"
-            with open(tmp, "wb") as _rf:
-                np.save(_rf, radius)
-            os.replace(tmp, radius_ckpt)
-        np.save(os.path.join(self._dir, "coarse_centroids.npy"), centroids)
-        np.save(os.path.join(self._dir, "coarse_radius.npy"), radius)
-        np.save(os.path.join(self._dir, "coarse_occupancy.npy"), occupancy)
+            _atomic.save_npy(radius_ckpt, radius)
+        _atomic.save_npy(os.path.join(self._dir, "coarse_centroids.npy"), centroids)
+        _atomic.save_npy(os.path.join(self._dir, "coarse_radius.npy"), radius)
+        _atomic.save_npy(os.path.join(self._dir, "coarse_occupancy.npy"), occupancy)
 
         ivf_meta = {
             "nlist": int(nlist),
@@ -698,8 +761,8 @@ class ShardedIndex:
             "occupancy": "coarse_occupancy.npy",
         }
         if hierarchical:
-            np.save(os.path.join(self._dir, "coarse_top.npy"), top)
-            np.save(os.path.join(self._dir, "coarse_leaf_top.npy"), leaf_top)
+            _atomic.save_npy(os.path.join(self._dir, "coarse_top.npy"), top)
+            _atomic.save_npy(os.path.join(self._dir, "coarse_leaf_top.npy"), leaf_top)
             ivf_meta.update(
                 hierarchical=True,
                 top_nlist=int(top_nlist),
@@ -711,8 +774,7 @@ class ShardedIndex:
         with open(self._manifest_path, encoding="utf-8") as f:
             manifest = json.load(f)
         manifest["ivf"] = ivf_meta
-        with open(self._manifest_path, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2)
+        _atomic.write_json(self._manifest_path, manifest, indent=2)
         self._ivf_meta = manifest["ivf"]
         self._ivf_centroids, self._ivf_radius = centroids, radius
         self._ivf_hier = hierarchical
@@ -763,9 +825,7 @@ class ShardedIndex:
         if shard is None:
             if len(self._open) >= self._max_open:
                 self._open.pop(next(iter(self._open)))  # FIFO evict -> frees its fds
-            shard = TQEIndex.open(
-                os.path.join(self._dir, self._shards[i].path), mmap=self._mmap
-            )
+            shard = self._open_shard(i)
             self._open[i] = shard
         return shard
 
@@ -818,9 +878,18 @@ class ShardedIndex:
         its time is in ``scan`` and no approximate-against-exact comparison is made.
         """
         mode = _scorer.resolve_mode(mode, False)
+        k = _args.check_k(k)
+        rerank = _args.check_rerank(rerank)
+        if nprobe is not None:
+            nprobe = _args.check_k(nprobe, "nprobe")
         q = np.asarray(queries, dtype=np.float32)
         if q.ndim == 1:
             q = q[None]
+        if q.ndim != 2 or not np.isfinite(q).all():
+            raise ValueError(
+                "queries must be one vector or a 2-D batch of finite values, "
+                f"got shape {q.shape}"
+            )
         use_ivf = nprobe is not None and self._ivf_meta is not None
         if use_ivf:
             tiered = bool(rerank and rerank_store is not None)
@@ -1054,9 +1123,7 @@ class ShardedIndex:
         best_ids = np.full((nq, k), -1, dtype=np.int64)
         best_sc = np.full((nq, k), -np.inf, dtype=np.float32)
         for si in shard_indices:
-            shard = TQEIndex.open(
-                os.path.join(self._dir, self._shards[si].path), mmap=self._mmap
-            )
+            shard = self._open_shard(si)
             # Sidecar name follows the shard's own file (global index), not the loop
             # position — so a server holding a shard *subset* reads the right sidecars.
             base = os.path.join(

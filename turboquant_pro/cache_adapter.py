@@ -317,7 +317,14 @@ class CompressedEmbeddingCache:
             self._miss_count += 1
             return None
         self._hit_count += 1
-        compressed = CompressedEmbedding.from_pgbytea(data, self._tq.dim, self._tq.bits)
+        compressed = CompressedEmbedding.from_pgbytea(
+            data,
+            self._tq.dim,
+            self._tq.bits,
+            seed=self._tq.seed,
+            rotation=self._tq.rotation,
+            codebook=self._tq.codebook,
+        )
         return self._tq.decompress_embedding(compressed)
 
     # ------------------------------------------------------------------ #

@@ -83,7 +83,8 @@ def test_copy_payload_roundtrips_to_search_bytea(q):
     blob = bytes.fromhex(hexa[3:])
     want = q.compress_embedding(x[0]).to_pgbytea()
     assert blob == want
-    ce = CompressedEmbedding.from_pgbytea(blob, 32, 3)
+    # A compact row carries no seed: pass the writing quantizer's (#348).
+    ce = CompressedEmbedding.from_pgbytea(blob, 32, 3, seed=q.seed)
     rec = q.decompress_embedding(ce)
     cos = float(rec @ x[0] / (np.linalg.norm(rec) * np.linalg.norm(x[0])))
     assert cos > 0.9

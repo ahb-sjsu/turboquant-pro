@@ -92,7 +92,7 @@ def main():
         ev = float(np.sum(pca._eigenvalues) / np.sum(pca._all_eigenvalues))
         index = ADCIndex(pca.with_quantizer(bits=bits)).add(C)
         i1, _ = index.search(Q, k=10)
-        ir = index.search(Q, k=10, rerank=5, originals=C)
+        ir = index.search(Q, k=10, rerank=5, originals=C, return_scores=False)
         bpv = pdim * bits // 8
         q = bench(lambda index=index: index.search(Q, k=10))
         print(

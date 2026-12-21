@@ -39,6 +39,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from . import _args
 from . import scorer as _scorer
 from .adc_index import ADCIndex, _normalize
 from .metrics import COSINE
@@ -588,10 +589,16 @@ class IVFIndex:
                 "adaptive probing (nprobe=None) bounds a cosine and cannot stop "
                 f"a {self._adc._metric!r} search correctly; pass nprobe"
             )
+        k = _args.check_k(k)
+        rerank = _args.check_rerank(rerank)
+        if nprobe is not None:
+            nprobe = _args.check_k(nprobe, "nprobe")
+        if rerank and self._originals is None:
+            raise ValueError(
+                "rerank > 0 needs the originals; build the IVF index with them"
+            )
         mode = _scorer.resolve_mode(mode, False)
-        q = np.asarray(queries, dtype=np.float32)
-        if q.ndim == 1:
-            q = q[None]
+        q = _args.as_queries(queries, self._adc.input_dim)
         nq = len(q)
         tr = _trace.begin(
             "IVFIndex.search",
@@ -662,15 +669,13 @@ class IVFIndex:
             )
         if rerank and self._originals is not None:
             approx_ids, approx_sc = ids, scores
-            ids, first_exact = self._adc._rerank(
-                ids, q, self._originals, k, first_scores=True
-            )
-            scores = np.full((nq, k), np.nan, dtype=np.float32)
+            ids, scores = self._adc._rerank(ids, q, self._originals, k)
             if tr:
                 tr.lap("rerank", candidates=int(kk), basis="originals")
+                first_exact = scores[0][ids[0] >= 0].tolist()
                 tr.results(approx_ids, approx_sc, ids, first_exact, k=k)
         else:
-            ids, scores = ids[:, :k], scores[:, :k]
+            ids, scores = _args.pad_results(ids, scores, k)
             if tr:
                 tr.results(ids, scores, k=k)
         if tr:
@@ -700,7 +705,7 @@ class IVFIndex:
     def _rerank(self, ids, q, k):
         # ids are rows of the originals, so the flat index's metric-exact rerank
         # applies unchanged; one definition of what reranking means.
-        return self._adc._rerank(ids, q, self._originals, k)
+        return self._adc._rerank(ids, q, self._originals, k)[0]
 
     def _trace_identity(self) -> dict:
         """What a trace needs to name this index (no payload)."""

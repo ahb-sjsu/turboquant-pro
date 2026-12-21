@@ -156,11 +156,16 @@ class TurboQuantNATSCodec:
             )
 
         packed_bytes = payload[_HEADER_SIZE:]
+        # The wire header names dim and bits only; seed, rotation and codebook
+        # are agreed out of band (both ends construct the codec with them).
         compressed = CompressedEmbedding(
             packed_bytes=packed_bytes,
             norm=norm,
             dim=dim,
             bits=bits,
+            seed=self._tq.seed,
+            rotation=self._tq.rotation,
+            codebook=self._tq.codebook,
         )
 
         return self._tq.decompress_embedding(compressed)

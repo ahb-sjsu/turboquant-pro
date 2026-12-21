@@ -162,16 +162,39 @@ class CompressedEmbedding:
         """Ratio of original to compressed size."""
         return self.original_size_bytes / max(self.size_bytes, 1)
 
-    def to_pgbytea(self) -> bytes:
+    def to_pgbytea(self, self_describing: bool = False) -> bytes:
         """Serialize to a single bytes object for PostgreSQL bytea storage.
 
-        Format: [4 bytes float32 norm][packed_bytes]
+        The default row is ``[4 bytes float32 norm][packed_bytes]``: compact, but
+        it records no dimension, bit width, seed, rotation or codebook, so the
+        reader must supply them (:meth:`from_pgbytea`). ``self_describing=True``
+        writes the row as a TQE1 record (:mod:`turboquant_pro.format`) instead,
+        which carries them; :meth:`from_pgbytea` reads both layouts.
         """
+        if self_describing:
+            from .format import pack
+
+            return pack(self)
         return struct.pack("<f", self.norm) + self.packed_bytes
 
     @classmethod
-    def from_pgbytea(cls, data: bytes, dim: int, bits: int) -> CompressedEmbedding:
+    def from_pgbytea(
+        cls,
+        data: bytes,
+        dim: int,
+        bits: int,
+        *,
+        seed: int = 42,
+        rotation: str = "qr",
+        codebook: str = LEGACY,
+    ) -> CompressedEmbedding:
         """Deserialize from PostgreSQL bytea.
+
+        A self-describing row (a TQE1 record) is read with its own parameters;
+        ``dim`` and ``bits`` must then agree with it. A compact row carries none,
+        so ``dim``, ``bits``, ``seed``, ``rotation`` and ``codebook`` are taken
+        as given: pass the writing quantizer's (``TurboQuantPGVector`` does).
+        The row's length must match ``dim`` and ``bits``.
 
         Args:
             data: Raw bytes from PostgreSQL bytea column.
@@ -181,9 +204,34 @@ class CompressedEmbedding:
         Returns:
             Reconstructed CompressedEmbedding.
         """
+        data = bytes(data)
+        if data[:4] == b"TQE1" and len(data) != 4 + packed_nbytes(dim, bits):
+            from .format import unpack
+
+            ce, _ = unpack(data)
+            if ce.dim != dim or ce.bits != bits:
+                raise ValueError(
+                    f"bytea row holds a dim={ce.dim}, bits={ce.bits} record; "
+                    f"expected dim={dim}, bits={bits}"
+                )
+            return ce
+        want = 4 + packed_nbytes(dim, bits)
+        if len(data) != want:
+            raise ValueError(
+                f"bytea row is {len(data)} bytes; a dim={dim}, bits={bits} row "
+                f"is {want} (4-byte norm + codes)"
+            )
         norm = struct.unpack("<f", data[:4])[0]
         packed_bytes = data[4:]
-        return cls(packed_bytes=packed_bytes, norm=norm, dim=dim, bits=bits)
+        return cls(
+            packed_bytes=packed_bytes,
+            norm=norm,
+            dim=dim,
+            bits=bits,
+            rotation=rotation,
+            seed=seed,
+            codebook=codebook,
+        )
 
 
 class TurboQuantPGVector:
@@ -306,6 +354,37 @@ class TurboQuantPGVector:
     # Internal helpers                                                    #
     # ------------------------------------------------------------------ #
 
+    def _check_record(self, compressed: CompressedEmbedding) -> None:
+        """Refuse a record this quantizer would decode wrongly: another
+        dimension, bit width, seed, rotation or codebook, or codes of the wrong
+        length. Each of these decoded to garbage without an error (issue #348)."""
+        if int(compressed.dim) != self.dim or int(compressed.bits) != self.bits:
+            raise ValueError(
+                f"record is dim={compressed.dim}, bits={compressed.bits}; this "
+                f"quantizer is dim={self.dim}, bits={self.bits}"
+            )
+        ce_seed = getattr(compressed, "seed", None)
+        if ce_seed is not None and int(ce_seed) != self.seed:
+            raise ValueError(
+                f"seed mismatch: record was encoded with seed={ce_seed} but this "
+                f"quantizer uses seed={self.seed}; its rotation differs, so the "
+                "decode would be wrong"
+            )
+        ce_rot = getattr(compressed, "rotation", "qr")
+        if ce_rot != self.rotation:
+            raise ValueError(
+                f"rotation mismatch: embedding was encoded with rotation={ce_rot!r} "
+                f"but this quantizer uses rotation={self.rotation!r}; decode would be "
+                "wrong. Rebuild the quantizer with the matching rotation."
+            )
+        self._check_codebook_matches(compressed)
+        want = packed_nbytes(self.dim, self.bits)
+        if len(compressed.packed_bytes) != want:
+            raise ValueError(
+                f"record holds {len(compressed.packed_bytes)} code bytes; "
+                f"dim={self.dim} at {self.bits} bits needs {want}"
+            )
+
     def _check_codebook_matches(self, compressed: CompressedEmbedding) -> None:
         """Refuse to decode indices against a codebook they were not written with."""
         ce_cb = getattr(compressed, "codebook", LEGACY)
@@ -402,14 +481,7 @@ class TurboQuantPGVector:
         Returns:
             Approximate float32 embedding of shape (dim,).
         """
-        ce_rot = getattr(compressed, "rotation", "qr")
-        if ce_rot != self.rotation:
-            raise ValueError(
-                f"rotation mismatch: embedding was encoded with rotation={ce_rot!r} "
-                f"but this quantizer uses rotation={self.rotation!r}; decode would be "
-                "wrong. Rebuild the quantizer with the matching rotation."
-            )
-        self._check_codebook_matches(compressed)
+        self._check_record(compressed)
         packed = np.frombuffer(compressed.packed_bytes, dtype=np.uint8)
         indices = self._unpack_bits_cpu(packed, compressed.dim)
 
@@ -788,7 +860,14 @@ class TurboQuantPGVector:
             # Handle memoryview from psycopg2
             if isinstance(bytea_data, memoryview):
                 bytea_data = bytes(bytea_data)
-            comp = CompressedEmbedding.from_pgbytea(bytea_data, self.dim, self.bits)
+            comp = CompressedEmbedding.from_pgbytea(
+                bytea_data,
+                self.dim,
+                self.bits,
+                seed=self.seed,
+                rotation=self.rotation,
+                codebook=self.codebook,
+            )
             compressed_list.append(comp)
 
         similarities = self.compressed_cosine_similarity(query, compressed_list)

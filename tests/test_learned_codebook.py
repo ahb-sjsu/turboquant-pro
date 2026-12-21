@@ -366,3 +366,35 @@ class TestFitCodebook:
         emb = _random_embeddings(n=1, dim=64, seed=42)[0]
         lq = fit_codebook(emb, dim=64, bits=3, seed=42)
         assert isinstance(lq, LearnedQuantizer)
+
+
+# Learned-table records name their table (issue #347).
+
+
+def test_learned_records_name_their_table_not_legacy():
+    from turboquant_pro import TurboQuantPGVector
+    from turboquant_pro import format as tqe
+    from turboquant_pro.learned_codebook import fit_codebook
+
+    X = np.random.default_rng(0).standard_t(3, (3000, 64)).astype(np.float32)
+    lq = fit_codebook(X, bits=3, seed=42)
+    ce = lq.compress_embedding(X[0])
+    assert ce.codebook.startswith("learned:") and ce.codebook != "legacy"
+    # The same quantizer still decodes its own records.
+    assert np.isfinite(lq.decompress_embedding(ce)).all()
+    # A legacy quantizer refuses them instead of decoding with the wrong table.
+    with pytest.raises(ValueError, match="codebook mismatch"):
+        TurboQuantPGVector(dim=64, bits=3, seed=42).decompress_embedding(ce)
+    # TQE1 cannot store the table, so the writer refuses the record.
+    with pytest.raises(ValueError, match="learned table"):
+        tqe.pack(ce)
+
+
+def test_two_learned_tables_get_different_names():
+    from turboquant_pro.learned_codebook import fit_codebook
+
+    rng = np.random.default_rng(1)
+    a = fit_codebook(rng.standard_t(3, (3000, 64)).astype(np.float32), bits=3)
+    b = fit_codebook(rng.standard_normal((3000, 64)).astype(np.float32) * 5, bits=3)
+    x = rng.standard_normal(64).astype(np.float32)
+    assert a.compress_embedding(x).codebook != b.compress_embedding(x).codebook

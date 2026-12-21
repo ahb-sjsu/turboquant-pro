@@ -477,8 +477,23 @@ class PCAMatryoshka:
             path: File path or writable binary file object.
         """
         self._check_fitted()
+        if isinstance(path, (str, Path)):
+            # np.savez appends ".npz" to a name without it; keep that, but
+            # write atomically so a crash never leaves a torn model file.
+            from ._atomic import atomic_open
+
+            target = str(path)
+            if not target.endswith(".npz"):
+                target += ".npz"
+            with atomic_open(target, "wb") as f:
+                self._savez(f)
+        else:
+            self._savez(path)
+        logger.info("PCAMatryoshka saved to %s", path)
+
+    def _savez(self, f) -> None:
         np.savez_compressed(
-            path,
+            f,
             components=self._components,
             mean=self._mean,
             eigenvalues=self._eigenvalues,
@@ -491,7 +506,6 @@ class PCAMatryoshka:
             sum=self._sum,
             cov_accum=self._cov_accum,
         )
-        logger.info("PCAMatryoshka saved to %s", path)
 
     @classmethod
     def load(cls, path: str | Path | BinaryIO) -> PCAMatryoshka:
@@ -815,6 +829,7 @@ class PCAMatryoshkaPipeline:
             norm=compressed.norm,
             dim=compressed.pca_dim,
             bits=compressed.bits,
+            seed=self.quantizer.seed,
             rotation=self.quantizer.rotation,
             codebook=self.quantizer.codebook,
         )
@@ -873,6 +888,7 @@ class PCAMatryoshkaPipeline:
                 norm=c.norm,
                 dim=c.pca_dim,
                 bits=c.bits,
+                seed=self.quantizer.seed,
                 rotation=self.quantizer.rotation,
                 codebook=self.quantizer.codebook,
             )

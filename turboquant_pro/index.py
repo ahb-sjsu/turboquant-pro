@@ -35,13 +35,16 @@ from datetime import datetime, timezone
 
 import numpy as np
 
+from . import _args
 from . import scorer as _scorer
 from .adc_index import ADCIndex, score_block
 from .codebooks import LEGACY, check_codebook
 from .index_file import (
+    IndexCorruptionError,
     read_container,
     read_directory,
     read_section,
+    verify_sections,
     write_container,
 )
 from .metrics import exact_scores
@@ -75,20 +78,65 @@ def _arr_bytes(a: np.ndarray) -> tuple[bytes, dict]:
     return a.tobytes(), {"dtype": a.dtype.str, "shape": list(a.shape)}
 
 
-def _arr_from(blob: bytes, spec: dict) -> np.ndarray:
-    return np.frombuffer(blob, dtype=np.dtype(spec["dtype"])).reshape(spec["shape"])
+def _spec_nbytes(name: str, spec: dict) -> tuple[np.dtype, tuple[int, ...], int]:
+    """The dtype, shape and byte length a section's ``meta`` entry declares."""
+    try:
+        dt = np.dtype(spec["dtype"])
+        shape = tuple(int(x) for x in spec["shape"])
+    except (KeyError, TypeError, ValueError) as e:
+        raise IndexCorruptionError(f"section {name!r}: bad array spec {spec!r}") from e
+    if any(x < 0 for x in shape) or dt.hasobject:
+        raise IndexCorruptionError(f"section {name!r}: bad array spec {spec!r}")
+    n = 1
+    for x in shape:
+        n *= x
+    return dt, shape, n * dt.itemsize
+
+
+def _arr_from(blob: bytes, spec: dict, name: str = "?") -> np.ndarray:
+    dt, shape, nbytes = _spec_nbytes(name, spec)
+    if nbytes != len(blob):
+        raise IndexCorruptionError(
+            f"section {name!r} holds {len(blob)} bytes; its declared shape "
+            f"{shape} of {dt.str} needs {nbytes}"
+        )
+    return np.frombuffer(blob, dtype=dt).reshape(shape)
 
 
 def _memmap_section(path: str, ref, spec: dict) -> np.ndarray:
     """Memory-map a container section as an array (read-only), so a large index
-    is never fully loaded into RAM — the OS pages in only what search touches."""
-    return np.memmap(
-        path,
-        dtype=np.dtype(spec["dtype"]),
-        mode="r",
-        offset=ref.offset,
-        shape=tuple(spec["shape"]),
-    )
+    is never fully loaded into RAM — the OS pages in only what search touches.
+    The declared shape must fill the section exactly (issue #350)."""
+    dt, shape, nbytes = _spec_nbytes(ref.name, spec)
+    if nbytes != ref.length:
+        raise IndexCorruptionError(
+            f"section {ref.name!r} holds {ref.length} bytes; its declared shape "
+            f"{shape} of {dt.str} needs {nbytes}"
+        )
+    if nbytes == 0:
+        return np.zeros(shape, dtype=dt)
+    return np.memmap(path, dtype=dt, mode="r", offset=ref.offset, shape=shape)
+
+
+def _check_new_ids(ids, m: int) -> np.ndarray:
+    """External ids for ``m`` new rows: integers, non-negative (``-1`` marks an
+    empty result slot) and distinct within the batch (issue #352)."""
+    a = np.asarray(ids)
+    if a.ndim != 1 or len(a) != m:
+        raise ValueError("ids length must match number of embeddings")
+    if a.dtype.kind == "f":
+        if not np.all(np.isfinite(a)) or not np.all(a == np.round(a)):
+            raise ValueError("ids must be integers")
+    elif m and a.dtype.kind not in "iu":
+        raise ValueError(f"ids must be integers, got dtype {a.dtype}")
+    a = a.astype(np.int64)
+    if m and a.min() < 0:
+        raise ValueError("ids must be non-negative; -1 marks an empty result slot")
+    uniq, counts = np.unique(a, return_counts=True)
+    if (counts > 1).any():
+        rep = uniq[counts > 1][:5].tolist()
+        raise ValueError(f"ids repeat within the batch: {rep}")
+    return a
 
 
 @dataclass
@@ -292,8 +340,26 @@ class TQEIndex:
         # meta first so a reader can learn the layout up front.
         write_container(path, self._format_version, [("meta", meta_blob), *sections])
 
+    def quantizer_fingerprint(self) -> dict:
+        """What two indexes must share for their scores to be comparable: the
+        metric, bit width, seed, rotation, codebook and a hash of the PCA basis.
+        Shards of one sharded index must all carry the same fingerprint."""
+        import hashlib
+
+        h = hashlib.sha256()
+        for a in (self._pca._mean, self._pca._components):
+            h.update(np.ascontiguousarray(a, dtype=np.float32).tobytes())
+        return {
+            "metric": self._metric,
+            "bits": self._bits,
+            "seed": self._seed,
+            "rotation": self._rotation,
+            "codebook": self._codebook,
+            "basis_sha256": h.hexdigest()[:16],
+        }
+
     @classmethod
-    def open(cls, path: str, mmap: bool = False) -> TQEIndex:
+    def open(cls, path: str, mmap: bool = False, verify: bool = False) -> TQEIndex:
         """Load an index from ``path`` (verifies every section's CRC32).
 
         With ``mmap=True`` the large arrays (codes, cnorm, vrnorm, originals,
@@ -302,8 +368,18 @@ class TQEIndex:
         over indexes too large to load. A memmap-opened index is read/search
         only: mutations (``add``/``delete``/``compact``) raise; reopen without
         ``mmap`` to modify. The small PCA basis + metadata are always read in.
+
+        **What a memory-mapped open checks.** The small sections' CRCs, the
+        section layout (every section inside the file, none overlapping) and
+        that each mapped array's declared shape fills its section exactly. It
+        does not read the large sections, so it cannot see flipped bytes inside
+        them; pass ``verify=True`` to check their CRCs at open (one streaming
+        read of the file), or run ``tqp index verify``. A RAM open always checks
+        every CRC.
         """
         if mmap:
+            if verify:
+                verify_sections(path)
             return cls._open_mmap(path)
         version, sections = read_container(path)
         if version not in _SUPPORTED:
@@ -315,7 +391,7 @@ class TQEIndex:
         arrays = meta["arrays"]
 
         def arr(name: str) -> np.ndarray:
-            return _arr_from(sections[name], arrays[name])
+            return _arr_from(sections[name], arrays[name], name)
 
         pca = PCAMatryoshka(
             input_dim=meta["pca"]["input_dim"],
@@ -380,7 +456,7 @@ class TQEIndex:
         arrays = meta["arrays"]
 
         def small(name: str) -> np.ndarray:
-            return _arr_from(read_section(path, ref[name]), arrays[name])
+            return _arr_from(read_section(path, ref[name]), arrays[name], name)
 
         def big(name: str) -> np.ndarray:
             return _memmap_section(path, ref[name], arrays[name])
@@ -446,30 +522,63 @@ class TQEIndex:
         keep_originals: bool,
     ) -> np.ndarray:
         x = np.asarray(x, dtype=np.float32)
+        if x.ndim != 2 or x.shape[1] != self._adc.input_dim:
+            raise ValueError(
+                f"embeddings must have shape (n, {self._adc.input_dim}), got {x.shape}"
+            )
+        if not np.isfinite(x).all():
+            raise ValueError("embeddings contain NaN or infinite values")
         m = len(x)
         if ids is None:
             new_ids = np.arange(self._next_id, self._next_id + m, dtype=np.int64)
         else:
-            new_ids = np.asarray(ids, dtype=np.int64)
-            if len(new_ids) != m:
-                raise ValueError("ids length must match number of embeddings")
-            dup = set(new_ids.tolist()) & set(self._id_pos)
-            if dup:
-                raise ValueError(f"ids already present: {sorted(dup)[:5]}")
+            new_ids = _check_new_ids(ids, m)
+            if self._id_pos:
+                dup = [i for i in new_ids.tolist() if i in self._id_pos]
+                if dup:
+                    raise ValueError(f"ids already present: {sorted(dup)[:5]}")
+        n0 = len(self._ids)
         self._adc.add(x)
-        self._ids = np.concatenate([self._ids, new_ids])
-        self._tomb = np.concatenate([self._tomb, np.zeros(m, dtype=np.uint8)])
+        # Each add() is a chunk; fuse small trailing chunks so many small adds do
+        # not leave thousands of padded chunks behind (issue #352).
+        self._adc.merge_small_chunks()
+        self._ids = self._extend("ids", self._ids, new_ids)
+        self._tomb = self._extend("tomb", self._tomb, np.zeros(m, dtype=np.uint8))
         # Originals are all-or-nothing for the index's lifetime.
         if keep_originals:
-            self._originals = (
-                x.copy()
-                if self._originals is None
-                else np.concatenate([self._originals, x])
-            )
+            self._originals = self._extend("originals", self._originals, x)
         if m:
             self._next_id = max(self._next_id, int(new_ids.max()) + 1)
-        self._reindex_ids()
+        if self._id_pos is None:
+            self._reindex_ids()
+        else:
+            self._id_pos.update(zip(new_ids.tolist(), range(n0, n0 + m)))
         return new_ids
+
+    def _extend(self, name: str, cur: np.ndarray | None, new: np.ndarray):
+        """``cur`` with ``new`` appended, in a buffer with spare capacity so a run
+        of small adds costs amortized O(rows added), not a full copy each time.
+        The returned array is a view of the buffer's filled prefix."""
+        bufs = self.__dict__.setdefault("_bufs", {})
+        n = 0 if cur is None else len(cur)
+        need = n + len(new)
+        buf = bufs.get(name)
+        if (
+            buf is None
+            or cur is None
+            or cur.base is not buf
+            or buf.shape[0] < need
+            or buf.shape[1:] != new.shape[1:]
+        ):
+            # Exact on the first fill (a bulk create holds no slack); 25% slack
+            # after, which keeps appends amortized O(1) per row.
+            cap = need if n == 0 else need + max(need // 4, 1024)
+            buf = np.empty((cap,) + new.shape[1:], dtype=new.dtype)
+            if n:
+                buf[:n] = cur
+            bufs[name] = buf
+        buf[n:need] = new
+        return buf[:need]
 
     def _require_mutable(self) -> None:
         if self._mmap:
@@ -591,9 +700,9 @@ class TQEIndex:
         rerank read stored originals; a rerank of reconstructions is not exact.
         """
         mode = _scorer.resolve_mode(mode, exact)
-        q = np.asarray(queries, dtype=np.float32)
-        if q.ndim == 1:
-            q = q[None]
+        k = _args.check_k(k)
+        rerank = _args.check_rerank(rerank)
+        q = _args.as_queries(queries, self._adc.input_dim)
         n_rows = self._adc.size
         if n_rows == 0:
             raise RuntimeError("index is empty")

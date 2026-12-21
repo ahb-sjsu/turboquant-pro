@@ -29,6 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
+from . import _atomic
 from .sharded_index import ShardedIndex
 from .telemetry import trace as _trace
 
@@ -213,8 +214,7 @@ def partition_manifest(manifest_path: str, n_servers: int, out_dir: str | None =
         # routes against the global table but scans only its local shards.
         sub["occ_rows"] = list(range(i, len(shards), n_servers))
         p = os.path.join(out_dir, f"server_{i:03d}.manifest.json")
-        with open(p, "w", encoding="utf-8") as f:
-            json.dump(sub, f, indent=2)
+        _atomic.write_json(p, sub, indent=2)
         paths.append(p)
     return paths
 

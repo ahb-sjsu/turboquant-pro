@@ -284,3 +284,55 @@ def test_a_one_token_spill_is_what_the_block_prevents():
     one = q.compress(x[:, :, :1], packed=True).nbytes()
     block = q.compress(x, packed=True).nbytes() / 64
     assert one > fp16 > 2 * block
+
+
+# Reorder, select and crop without re-quantizing (issue #358).
+
+
+def _filled_layer(b=2, s=1024, hot=64, spill=64):
+    from turboquant_pro.hf_cache import TurboQuantLayer
+
+    torch.manual_seed(0)
+    layer = TurboQuantLayer(hot_window=hot, spill_block=spill)
+    k = torch.randn(b, 4, s, 64) + 3 * torch.randn(1, 4, 1, 64)
+    v = torch.randn(b, 4, s, 64)
+    layer.update(k, v)
+    return layer
+
+
+def test_identity_reorders_are_exact():
+    layer = _filled_layer()
+    k0, v0 = (t.clone() for t in layer._full())
+    for _ in range(32):
+        layer.reorder_cache(torch.arange(2))
+    k1, v1 = layer._full()
+    assert torch.equal(k0, k1) and torch.equal(v0, v1)
+
+
+def test_reorder_permutes_rows_exactly():
+    layer = _filled_layer(b=3)
+    k0, v0 = (t.clone() for t in layer._full())
+    perm = torch.tensor([2, 0, 0])
+    layer.reorder_cache(perm)
+    k1, v1 = layer._full()
+    assert torch.equal(k1, k0[perm]) and torch.equal(v1, v0[perm])
+
+
+def test_repeat_interleave_and_select_are_exact():
+    layer = _filled_layer(b=2)
+    k0, _ = (t.clone() for t in layer._full())
+    layer.batch_repeat_interleave(3)
+    assert torch.equal(layer._full()[0], k0.repeat_interleave(3, dim=0))
+    layer.batch_select_indices(torch.tensor([5, 0]))
+    assert torch.equal(layer._full()[0], k0[[1, 0]])
+
+
+@pytest.mark.parametrize("cut", [1000, 970, 700, 64, -3])
+def test_crop_keeps_the_prefix(cut):
+    layer = _filled_layer()
+    k0, v0 = (t.clone() for t in layer._full())
+    layer.crop(cut)
+    n = cut if cut >= 0 else 1024 + cut
+    k1, v1 = layer._full()
+    assert layer.get_seq_length() == n and k1.shape[-2] == n
+    assert torch.equal(k1, k0[:, :, :n]) and torch.equal(v1, v0[:, :, :n])

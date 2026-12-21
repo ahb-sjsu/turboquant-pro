@@ -992,29 +992,39 @@ class TurboQuantKVCache:
         return len(self._hot_keys)
 
     def append(self, key: np.ndarray, value: np.ndarray) -> None:
-        """Add a new KV pair for one token.
+        """Add the KV pairs for one or more tokens.
 
         If the hot window exceeds ``hot_window`` tokens, the oldest
-        entries are compressed and moved to cold storage.
+        entries are compressed and moved to cold storage. A
+        ``(batch, n_heads, seq, head_dim)`` input appends ``seq`` tokens.
 
         Args:
             key: Key tensor of shape ``(1, n_heads, 1, head_dim)`` or
                 ``(n_heads, head_dim)``.
             value: Value tensor with the same shape convention.
         """
-        # Normalise to (1, n_heads, 1, head_dim)
+        # Normalise to (1, n_heads, seq, head_dim)
         if key.ndim == 2:
             key = key[np.newaxis, :, np.newaxis, :]
         if value.ndim == 2:
             value = value[np.newaxis, :, np.newaxis, :]
+        if key.ndim != 4 or key.shape[:3] != value.shape[:3]:
+            raise ValueError(
+                "key and value must be (n_heads, head_dim) or "
+                "(batch, n_heads, seq, head_dim) with matching batch, heads and "
+                f"seq; got {key.shape} and {value.shape}"
+            )
 
-        self._hot_keys.append(key)
-        self._hot_values.append(value)
-        self._total_len += 1
+        # One hot entry per token. A multi-token append counted as one token
+        # and later flushes sliced it to one token, losing the rest (issue #361).
+        for t in range(key.shape[2]):
+            self._hot_keys.append(key[:, :, t : t + 1, :])
+            self._hot_values.append(value[:, :, t : t + 1, :])
+            self._total_len += 1
 
-        # Check if we need to flush hot window to cold storage
-        if len(self._hot_keys) > self.hot_window:
-            self._flush_to_cold()
+            # Check if we need to flush hot window to cold storage
+            if len(self._hot_keys) > self.hot_window:
+                self._flush_to_cold()
 
     def _flush_to_cold(self) -> None:
         """Compress half of the hot window and move to cold storage."""

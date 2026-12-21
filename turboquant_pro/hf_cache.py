@@ -71,6 +71,30 @@ from .per_channel_kv import PerChannelKV
 __all__ = ["TurboQuantCache", "TurboQuantLayer", "enable_turboquant_cache"]
 
 
+class _Rows(list):
+    """One spilled block: a compressed chunk per batch row.
+
+    Rows are compressed separately so that beam search and batch selection only
+    permute chunks. Decoding the whole cache and compressing it again on every
+    reorder or crop re-quantized already-quantized values, and the error grew
+    with each call (issue #358)."""
+
+    def nbytes(self) -> int:
+        return sum(c.nbytes() for c in self)
+
+
+def _row_indices(idx, batch: int) -> list[int]:
+    """Batch indices as Python ints from a tensor, array, list or boolean mask."""
+    if hasattr(idx, "detach"):
+        idx = idx.detach().cpu().numpy()
+    a = np.asarray(idx)
+    if a.dtype == bool:
+        if a.shape != (batch,):
+            raise ValueError(f"boolean batch mask must have shape ({batch},)")
+        a = np.nonzero(a)[0]
+    return [int(i) for i in a.reshape(-1)]
+
+
 class TurboQuantLayer(CacheLayerMixin):
     """One layer's tiered hot/cold TurboQuant cache.
 
@@ -197,14 +221,21 @@ class TurboQuantLayer(CacheLayerMixin):
 
         overflow = self._hot_keys.shape[-2] - self.hot_window
         if overflow >= self.spill_block:
-            spill_k = self._hot_keys[:, :, :overflow, :]
-            spill_v = self._hot_values[:, :, :overflow, :]
-            # Keys -> per-channel asym-NF4 (+outliers); values -> PolarQuant. Packed.
+            spill_k = self._to_numpy(self._hot_keys[:, :, :overflow, :])
+            spill_v = self._to_numpy(self._hot_values[:, :, :overflow, :])
+            # Keys -> per-channel asym-NF4 (+outliers); values -> PolarQuant.
+            # Packed, one chunk per batch row (see _Rows).
             self._cold_keys.append(
-                self._kq.compress(self._to_numpy(spill_k), packed=True)
+                _Rows(
+                    self._kq.compress(spill_k[b : b + 1], packed=True)
+                    for b in range(spill_k.shape[0])
+                )
             )
             self._cold_values.append(
-                self._vq.compress(self._to_numpy(spill_v), packed=True, kind="value")
+                _Rows(
+                    self._vq.compress(spill_v[b : b + 1], packed=True, kind="value")
+                    for b in range(spill_v.shape[0])
+                )
             )
             self._cold_lengths.append(int(overflow))
             self._hot_keys = self._hot_keys[:, :, overflow:, :].contiguous()
@@ -215,11 +246,15 @@ class TurboQuantLayer(CacheLayerMixin):
         if not self._cold_keys:
             return self._hot_keys, self._hot_values
 
-        key_parts = [self._to_torch(self._kq.decompress(c)) for c in self._cold_keys]
-        val_parts = [self._to_torch(self._vq.decompress(c)) for c in self._cold_values]
+        key_parts = [self._decode(self._kq, rows) for rows in self._cold_keys]
+        val_parts = [self._decode(self._vq, rows) for rows in self._cold_values]
         key_parts.append(self._hot_keys)
         val_parts.append(self._hot_values)
         return torch.cat(key_parts, dim=-2), torch.cat(val_parts, dim=-2)
+
+    def _decode(self, codec, rows: _Rows):
+        """One spilled block, dequantized, as a [B, H, len, D] tensor."""
+        return self._to_torch(np.concatenate([codec.decompress(c) for c in rows], 0))
 
     # ------------------------------------------------------------------ #
     # Contract: sizes / masks                                            #
@@ -262,52 +297,66 @@ class TurboQuantLayer(CacheLayerMixin):
         self._cold_lengths = []
         self._seq_len = 0
 
-    def _reload(self, keys, values) -> None:
-        """Drop all state and re-ingest a full (already-dense) K/V pair."""
-        b, h, _s, d = keys.shape
-        self._hot_keys = keys.new_zeros((b, h, 0, d))
-        self._hot_values = values.new_zeros((b, h, 0, d))
-        self._cold_keys = []
-        self._cold_values = []
-        self._cold_lengths = []
-        self._seq_len = 0
-        if keys.shape[-2] > 0:
-            self._ingest(keys, values)
-
     def crop(self, max_length: int) -> None:
-        """Crop to ``max_length`` tokens (negative => drop that many from the end)."""
+        """Crop to ``max_length`` tokens (negative => drop that many from the end).
+
+        Spilled blocks before the cut are kept as they are; a block the cut
+        falls inside is dequantized once and its kept tokens go back to the
+        hot window. A cut inside the hot window (the usual case, a rejected
+        speculative draft) only slices it.
+        """
         if not self.is_initialized:
             return
         seq_len = self.get_seq_length()
         if max_length < 0:
             max_length = seq_len - abs(max_length)
+        max_length = max(int(max_length), 0)
         if seq_len <= max_length:
             return
-        keys, values = self._full()
-        self._reload(keys[:, :, :max_length, :], values[:, :, :max_length, :])
+        cold_total = sum(self._cold_lengths)
+        if max_length >= cold_total:
+            keep = max_length - cold_total
+            self._hot_keys = self._hot_keys[:, :, :keep, :].contiguous()
+            self._hot_values = self._hot_values[:, :, :keep, :].contiguous()
+            self._seq_len = max_length
+            return
+        pos = 0
+        for i, n in enumerate(self._cold_lengths):
+            if pos + n > max_length:
+                keep = max_length - pos
+                k = self._decode(self._kq, self._cold_keys[i])[:, :, :keep, :]
+                v = self._decode(self._vq, self._cold_values[i])[:, :, :keep, :]
+                del self._cold_keys[i:], self._cold_values[i:], self._cold_lengths[i:]
+                self._hot_keys = k.contiguous()
+                self._hot_values = v.contiguous()
+                break
+            pos += n
+        self._seq_len = max_length
+
+    def _select_rows(self, rows: list[int]) -> None:
+        """Keep batch rows ``rows`` (in that order, repeats allowed) everywhere."""
+        idx = torch.as_tensor(rows, dtype=torch.long, device=self._hot_keys.device)
+        self._hot_keys = self._hot_keys.index_select(0, idx).contiguous()
+        self._hot_values = self._hot_values.index_select(0, idx).contiguous()
+        self._cold_keys = [_Rows(blk[r] for r in rows) for blk in self._cold_keys]
+        self._cold_values = [_Rows(blk[r] for r in rows) for blk in self._cold_values]
 
     def reorder_cache(self, beam_idx) -> None:
-        """Reorder the batch dim for beam search."""
+        """Reorder the batch dim for beam search (no re-quantization)."""
         if not self.is_initialized or self.get_seq_length() == 0:
             return
-        keys, values = self._full()
-        idx = beam_idx.to(keys.device)
-        self._reload(keys.index_select(0, idx), values.index_select(0, idx))
+        self._select_rows(_row_indices(beam_idx, self._hot_keys.shape[0]))
 
     def batch_repeat_interleave(self, repeats: int) -> None:
         if not self.is_initialized or self.get_seq_length() == 0:
             return
-        keys, values = self._full()
-        self._reload(
-            keys.repeat_interleave(repeats, dim=0),
-            values.repeat_interleave(repeats, dim=0),
-        )
+        b = self._hot_keys.shape[0]
+        self._select_rows([i for i in range(b) for _ in range(int(repeats))])
 
     def batch_select_indices(self, indices) -> None:
         if not self.is_initialized or self.get_seq_length() == 0:
             return
-        keys, values = self._full()
-        self._reload(keys[indices, ...], values[indices, ...])
+        self._select_rows(_row_indices(indices, self._hot_keys.shape[0]))
 
     # Offloading is a no-op here (compressed cold store already lives on CPU/numpy).
     def offload(self) -> None:  # pragma: no cover - GPU/offload path

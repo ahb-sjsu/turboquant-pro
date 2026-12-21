@@ -750,11 +750,15 @@ class TurboQuantKVConnector(_Base):  # type: ignore[misc, valid-type]
     def get_num_new_matched_tokens(
         self, request: Any, num_computed_tokens: int, *args: Any, **kwargs: Any
     ) -> tuple[int, bool]:
-        """Tokens the store can supply beyond vLLM's own prefix cache."""
-        rid = getattr(request, "request_id", None) or str(request)
-        matched = self.store.matched_tokens(rid)
-        extra = max(0, matched - int(num_computed_tokens))
-        return extra, False  # synchronous load: nothing pending async
+        """Tokens this connector will load beyond vLLM's own prefix cache: none.
+
+        :meth:`start_load_kv` does not yet write saved KV back into vLLM's
+        paged cache, so offering stored tokens would tell the scheduler they
+        are present while attention ran over blocks nobody filled (issue
+        #360). The store still answers :meth:`TurboQuantBlockStore.matched_tokens`
+        for host-side use.
+        """
+        return 0, False
 
     def update_state_after_alloc(self, *args: Any, **kwargs: Any) -> None:
         return None
@@ -786,11 +790,32 @@ class TurboQuantKVConnector(_Base):  # type: ignore[misc, valid-type]
     ) -> None:
         """Quantize one layer's (keys, values) pair into the store.
 
-        vLLM hands the layer's paged KV tensor; the MVP treats index 0 as keys
-        and index 1 as values (the layout every current attention backend
-        uses) and stores under the request id carried in ``attn_metadata``.
+        Takes a dense ``(2, B, H, S, D)`` (or ``(2, H, S, D)``) pair for one
+        request, named by ``request_id`` on ``attn_metadata`` or as a keyword.
+
+        **Experimental; not yet a vLLM engine integration.** vLLM hands a
+        *paged* cache (for FlashAttention ``(2, num_blocks, block_size, H, D)``)
+        holding every running request, with the tokens of this step named by
+        ``attn_metadata.slot_mapping``. Reading that as one request's dense
+        tensor stored block slots as heads and heads as tokens, under a request
+        id vLLM does not provide (issue #360). Until per-request block
+        selection is implemented and tested against a running engine, a call
+        that carries a ``slot_mapping`` or no request id stores nothing and is
+        counted under the ``saves_skipped`` metric.
         """
-        rid = str(getattr(attn_metadata, "request_id", kwargs.get("request_id", "_")))
+        rid = getattr(attn_metadata, "request_id", None) or kwargs.get("request_id")
+        if rid is None or getattr(attn_metadata, "slot_mapping", None) is not None:
+            self.store.metrics.inc("saves_skipped")
+            if not getattr(self, "_warned_skip", False):
+                self._warned_skip = True
+                logger.warning(
+                    "TurboQuantKVConnector: not saving layer %s: %s. The "
+                    "connector does not read vLLM's paged KV cache yet (#360).",
+                    layer_name,
+                    "no request id" if rid is None else "paged layout",
+                )
+            return
+        rid = str(rid)
         keys, values = kv_layer[0], kv_layer[1]
         if self.store.async_saves:
             self.store.save_async(rid, layer_name, keys, values)

@@ -148,7 +148,9 @@ def main(argv: list[str] | None = None) -> int:
     index = ADCIndex(pipe).add(base)
 
     single, _ = index.search(queries, k=args.k)
-    reranked = index.search(queries, k=args.k, rerank=args.oversample, originals=base)
+    reranked = index.search(
+        queries, k=args.k, rerank=args.oversample, originals=base, return_scores=False
+    )
     recall = _recall_at_k(gt, np.asarray(single), args.k)
     recall_rr = _recall_at_k(gt, np.asarray(reranked), args.k)
 
