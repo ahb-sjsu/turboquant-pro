@@ -275,3 +275,64 @@ def test_new_nodes_are_reachable_after_sync_and_reopen(tmp_path):
 def test_m_below_two_is_refused():
     with pytest.raises(ValueError, match="M must be at least 2"):
         CompressedHNSW(TurboQuantPGVector(dim=16, bits=3), M=1)
+
+
+def _small(tq, n=40, seed=0):
+    h = CompressedHNSW(tq, M=4, ef_construction=20)
+    X = np.random.default_rng(seed).standard_normal((n, tq.dim)).astype(np.float32)
+    for i in range(n):
+        h.insert(i, X[i])
+    return h
+
+
+def test_header_records_rotation_and_codebook(tmp_path):
+    """TQHNSW02 names the rotation and codebook; a quantizer that differs in
+    either is refused instead of decoding every node wrongly (#346, #348)."""
+    path = str(tmp_path / "h.tqhnsw")
+    _small(TurboQuantPGVector(dim=64, bits=3, seed=5)).save(path)
+    assert open(path, "rb").read(8) == b"TQHNSW02"
+    assert CompressedHNSW.open(path, TurboQuantPGVector(dim=64, bits=3, seed=5))
+    other = TurboQuantPGVector(dim=64, bits=3, seed=5, rotation="hadamard")
+    with pytest.raises(ValueError, match="rotation='qr'"):
+        CompressedHNSW.load(path, other)
+
+
+def test_version_1_files_still_load(tmp_path):
+    tq = TurboQuantPGVector(dim=32, bits=3, seed=5)
+    h = _small(tq)
+    path = tmp_path / "h.tqhnsw"
+    h.save(str(path))
+    raw = path.read_bytes()
+    names = 1 + len(b"qr") + 1 + len(tq.codebook.encode())
+    v1 = b"TQHNSW01" + raw[8:31] + raw[31 + names :]
+    path.write_bytes(v1)
+    back = CompressedHNSW.load(str(path), tq)
+    assert back.n_vectors == h.n_vectors
+    for nid, node in h._nodes.items():
+        assert back._nodes[nid].compressed.packed_bytes == node.compressed.packed_bytes
+
+
+def test_a_record_with_the_wrong_code_length_is_refused(tmp_path):
+    tq = TurboQuantPGVector(dim=32, bits=3, seed=5)
+    path = tmp_path / "h.tqhnsw"
+    _small(tq).save(str(path))
+    raw = bytearray(path.read_bytes())
+    head = 31 + 1 + 2 + 1 + len(tq.codebook.encode())
+    raw[head + 8 : head + 10] = (5).to_bytes(2, "little")  # first node's code length
+    path.write_bytes(bytes(raw))
+    with pytest.raises(ValueError, match="code bytes"):
+        CompressedHNSW.load(str(path), tq)
+
+
+@pytest.mark.parametrize("bad", [-1, 2**31, 1.5, True, "3"])
+def test_ids_must_be_non_negative_int32(bad):
+    h = CompressedHNSW(TurboQuantPGVector(dim=16, bits=3), M=4)
+    with pytest.raises((TypeError, ValueError)):
+        h.insert(bad, np.ones(16, np.float32))
+
+
+def test_a_repeated_id_is_refused():
+    h = CompressedHNSW(TurboQuantPGVector(dim=16, bits=3), M=4)
+    h.insert(7, np.ones(16, np.float32))
+    with pytest.raises(ValueError, match="already in the index"):
+        h.insert(7, np.ones(16, np.float32))

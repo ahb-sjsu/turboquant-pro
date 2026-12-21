@@ -44,6 +44,7 @@ import numpy as np
 
 from . import _args, _atomic
 from .ans_codec import ANSCodec
+from .packed_codes import packed_nbytes
 from .pgvector import CompressedEmbedding, TurboQuantPGVector
 from .telemetry import trace as _trace
 
@@ -116,6 +117,13 @@ class CompressedHNSW:
     ) -> None:
         if int(M) < 2:
             raise ValueError(f"M must be at least 2 (level factor 1/ln M), got {M}")
+        if not (int(M) < 2**16 and 0 < int(ef_construction) < 2**16):
+            raise ValueError("M and ef_construction must fit the file's uint16")
+        if not (0 < tq.dim < 2**16 and 0 <= tq.seed < 2**32):
+            raise ValueError(
+                f"the file stores dim as uint16 and seed as uint32; got "
+                f"dim={tq.dim}, seed={tq.seed}"
+            )
         self._tq = tq
         self._M = M
         self._ef_construction = ef_construction
@@ -331,9 +339,17 @@ class CompressedHNSW:
         graph using the standard HNSW algorithm.
 
         Args:
-            id: External vector ID (must be unique).
+            id: External vector ID: unique, and a non-negative int32 (the
+                file stores ids as int32 and uses -1 for "no entry point").
             embedding: Raw float32 embedding of shape ``(dim,)``.
         """
+        if isinstance(id, bool) or not isinstance(id, (int, np.integer)):
+            raise TypeError(f"id must be an integer, got {type(id).__name__}")
+        id = int(id)  # noqa: A001
+        if not 0 <= id < 2**31:
+            raise ValueError(f"id must be in [0, 2**31), got {id}")
+        if id in self._nodes:
+            raise ValueError(f"id {id} is already in the index")
         embedding = np.asarray(embedding, dtype=np.float32).ravel()
 
         # 1. Compress
@@ -661,7 +677,8 @@ class CompressedHNSW:
     # Save / Load with compressed graph                                    #
     # ------------------------------------------------------------------ #
 
-    _MAGIC = b"TQHNSW01"
+    _MAGIC = b"TQHNSW02"  # 02 adds rotation and codebook; 01 is still read
+    _MAGIC_V1 = b"TQHNSW01"
 
     def save(self, path: str) -> None:
         """Serialize the entire index to a binary file.
@@ -673,10 +690,13 @@ class CompressedHNSW:
             [2 bytes]  ef_construction (uint16 LE)
             [4 bytes]  top_layer (int32 LE)
             [4 bytes]  entry_point (int32 LE, -1 if None)
-            [4 bytes]  n_vectors (uint32 LE)
+            [4 bytes]  record count (uint32 LE; append() can write a node
+                       again, and the last record of an id wins)
             [2 bytes]  dim (uint16 LE)
             [1 byte]   bits (uint8)
             [4 bytes]  seed (uint32 LE)
+            [1 byte]   rotation name length, then the name (UTF-8)   (02 only)
+            [1 byte]   codebook name length, then the name (UTF-8)   (02 only)
             --- per node (repeated n_vectors times) ---
             [4 bytes]  node_id (int32 LE)
             [4 bytes]  norm (float32 LE)
@@ -701,6 +721,9 @@ class CompressedHNSW:
             f.write(struct.pack("<i", ep))
             f.write(struct.pack("<I", len(self._nodes)))
             f.write(struct.pack("<HBI", self._tq.dim, self._tq.bits, self._tq.seed))
+            for name in (self._tq.rotation, self._tq.codebook):
+                raw = str(name).encode("utf-8")
+                f.write(struct.pack("<B", len(raw)) + raw)
 
             # Nodes
             for node_id, node in self._nodes.items():
@@ -751,7 +774,7 @@ class CompressedHNSW:
 
         with open(path, "rb") as f:
             magic = f.read(8)
-            if magic != cls._MAGIC:
+            if magic not in (cls._MAGIC, cls._MAGIC_V1):
                 raise ValueError(f"Invalid magic: {magic!r} (expected {cls._MAGIC!r})")
 
             M, ef_construction = struct.unpack("<HH", f.read(4))
@@ -761,15 +784,34 @@ class CompressedHNSW:
             n_vectors = struct.unpack("<I", f.read(4))[0]
             dim, bits, seed = struct.unpack("<HBI", f.read(7))
 
-            # Validate TQ parameters.
-            if dim != tq.dim or bits != tq.bits or seed != tq.seed:
+            # Validate TQ parameters. A version-1 file records no rotation or
+            # codebook, so for it the caller's are taken on trust.
+            rotation = getattr(tq, "rotation", "qr")
+            codebook = getattr(tq, "codebook", "legacy")
+            if magic == cls._MAGIC:
+                names = []
+                for _ in range(2):
+                    (n,) = struct.unpack("<B", f.read(1))
+                    names.append(f.read(n).decode("utf-8"))
+                rotation_f, codebook_f = names
+            else:
+                rotation_f, codebook_f = rotation, codebook
+            if (dim, bits, seed, rotation_f, codebook_f) != (
+                tq.dim,
+                tq.bits,
+                tq.seed,
+                rotation,
+                codebook,
+            ):
                 raise ValueError(
-                    f"TQ parameter mismatch: file has "
-                    f"(dim={dim}, bits={bits}, seed={seed}), "
-                    f"tq has (dim={tq.dim}, bits={tq.bits}, seed={tq.seed})"
+                    f"TQ parameter mismatch: file has (dim={dim}, bits={bits}, "
+                    f"seed={seed}, rotation={rotation_f!r}, codebook={codebook_f!r}), "
+                    f"tq has (dim={tq.dim}, bits={tq.bits}, seed={tq.seed}, "
+                    f"rotation={rotation!r}, codebook={codebook!r})"
                 )
 
             index = cls(tq, M=M, ef_construction=ef_construction)
+            code_len = packed_nbytes(dim, bits)
             index._top_layer = top_layer
             index._entry_point = entry_point
 
@@ -778,6 +820,11 @@ class CompressedHNSW:
                 norm = struct.unpack("<f", f.read(4))[0]
                 packed_len = struct.unpack("<H", f.read(2))[0]
                 packed_bytes = f.read(packed_len)
+                if packed_len != code_len or len(packed_bytes) != code_len:
+                    raise ValueError(
+                        f"{path}: node {node_id} holds {len(packed_bytes)} code "
+                        f"bytes; dim={dim} at {bits} bits needs {code_len}"
+                    )
 
                 compressed = CompressedEmbedding(
                     packed_bytes=packed_bytes,
@@ -785,8 +832,8 @@ class CompressedHNSW:
                     dim=dim,
                     bits=bits,
                     seed=seed,
-                    rotation=getattr(tq, "rotation", "qr"),
-                    codebook=getattr(tq, "codebook", "legacy"),
+                    rotation=rotation,
+                    codebook=codebook,
                 )
 
                 # Unpack indices for fast lookup-table distance.

@@ -70,6 +70,24 @@ codebook or code length differs from its own (issue #348).
   [f32 norm][codes]`. The codec on each side is built with the same seed,
   rotation and codebook.
 
+### TQHNSW: the compressed HNSW graph file
+
+`CompressedHNSW.save` writes `TQHNSW02`: a fixed header (`M`, `ef_construction`,
+top layer, entry point, record count, `u16 dim`, `u8 bits`, `u32 seed`), then the
+rotation and codebook names (each a `u8` length and UTF-8 bytes), then one record
+per node (`i32 id`, `f32 norm`, codes, and each layer's neighbour list,
+ANS-coded). `load` refuses a quantizer whose dimension, bit width, seed,
+rotation or codebook differs from the header, and a record whose code length
+does not match. `TQHNSW01` files, which name no rotation or codebook, still
+load; for them the caller's quantizer is taken on trust.
+
+`append()`/`sync()` add records at the end: the new nodes, and a fresh record
+for every saved node whose neighbour lists changed. A node can therefore have
+several records; the last one wins, and the header counts records, not nodes.
+The records are written and synced before the header, so a crash leaves the old
+count and the loader ignores the unfinished tail. `sync()` compacts with a full
+atomic save once superseded records outnumber the nodes (issue #346).
+
 ## 2. TQIX — the persisted index container
 
 The whole `TQEIndex` on disk: a versioned directory of CRC-checked byte sections.
