@@ -1,8 +1,14 @@
 name: publish
 
-# Publish to PyPI when a GitHub Release is published (or on manual dispatch),
-# via PyPI Trusted Publishing (OIDC) with PEP 740 provenance attestations —
-# no long-lived API token.
+# Publish to PyPI when a GitHub Release is published (or on manual dispatch
+# from a version tag), via PyPI Trusted Publishing (OIDC) with PEP 740
+# provenance attestations — no long-lived API token.
+#
+# Every run must name a version: the release tag, or for a manual run the tag
+# it is dispatched from, must be v<__version__>, and CI must have passed on
+# that commit. Actions are pinned by commit (the tag each SHA was taken from is
+# in the comment) and build tools by version, so a moved tag or a new tool
+# release cannot change what is uploaded.
 #
 # ── ONE-TIME PyPI SETUP (required before the next release) ───────────────────
 # Add a Trusted Publisher for this project at:
@@ -11,7 +17,9 @@ name: publish
 #     Owner             : ahb-sjsu
 #     Repository name    : turboquant-pro
 #     Workflow filename  : publish.yml
-#     Environment        : (leave blank)
+#     Environment        : pypi
+# and, under the repository's Settings → Environments, give the `pypi`
+# environment a required reviewer and a deployment rule allowing only v* tags.
 # Once that exists, no PYPI_API_TOKEN secret is needed; the OIDC exchange below
 # authenticates the upload and PyPI records signed provenance for each artifact.
 # (The secret can be revoked after the first successful trusted-publishing run.)
@@ -25,33 +33,49 @@ jobs:
     # Only version releases publish. Any other release (a data asset, say) would
     # otherwise build whatever master holds under its current version string and
     # upload any wheel filename PyPI lacks, as happened on 2026-10-02.
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'v')
+    # A manual run counts only from a version tag (Use workflow from: vX.Y.Z).
+    if: >-
+      (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v'))
+      || (github.event_name == 'workflow_dispatch' && github.ref_type == 'tag'
+          && startsWith(github.ref_name, 'v'))
     runs-on: ubuntu-latest
+    environment: pypi
     permissions:
       id-token: write   # mint the OIDC token Trusted Publishing exchanges with PyPI
       contents: read
+      actions: read     # look up the CI run for this commit
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       # The tag must name the version being built: v<__version__>.
       - name: Tag matches package version
-        if: github.event_name == 'release'
         env:
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || github.ref_name }}
         run: |
           VER=$(python3 -c "import re; print(re.search(r'__version__ = \"([^\"]+)\"', open('turboquant_pro/__init__.py').read()).group(1))")
           if [ "$TAG" != "v$VER" ]; then
-            echo "::error::release tag $TAG does not match package version v$VER; not publishing"
+            echo "::error::tag $TAG does not match package version v$VER; not publishing"
             exit 1
           fi
-      - uses: actions/setup-python@v5
+      # Only a commit the test suite passed on is published.
+      - name: CI passed on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          N=$(gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=$SHA&status=success" --jq .total_count)
+          if [ "${N:-0}" -lt 1 ]; then
+            echo "::error::no successful CI run for $SHA; not publishing"
+            exit 1
+          fi
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.12"
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff  # v5.6.0
         with:
           go-version: "1.22"
       - name: Build sdist + wheel
         run: |
-          python -m pip install --upgrade build
+          python -m pip install build==1.6.1
           python -m build
       # The console's Go terminal client, bundled in one wheel per Linux
       # architecture (hatch_build.py); pip on Linux prefers these over the pure
@@ -63,11 +87,11 @@ jobs:
           done
       - name: Check artifacts
         run: |
-          python -m pip install --upgrade twine
+          python -m pip install twine==7.0.0
           python -m twine check dist/*
           python tests/wheel_check.py dist/*.whl
       - name: Publish to PyPI (Trusted Publishing + provenance)
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
         with:
           # No `password:` → the action uses OIDC Trusted Publishing. With no
           # explicit password, `attestations: true` is honored and PEP 740
