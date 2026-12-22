@@ -314,12 +314,15 @@ def _calibration_block(idx, queries, k, rerank_grid):
     originals = getattr(idx, "_originals", None)
     if originals is None:
         return None
+    from .metrics import exact_scores
+
     q = np.asarray(queries, dtype=np.float32)
     live = np.flatnonzero(np.asarray(idx._tomb) == 0)
     base = np.asarray(originals)[live]
-    bn = base / np.maximum(np.linalg.norm(base, axis=1, keepdims=True), 1e-30)
-    qn = q / np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-30)
-    gt_pos = np.argsort(-(qn @ bn.T), axis=1)[:, :k]
+    # Ground truth in the index's own metric (issue #377): a cosine top-k scored
+    # an inner-product or L2 index against neighbours it was not asked for.
+    metric = idx.stats()["metric"]
+    gt_pos = np.argsort(-exact_scores(q, base, metric), axis=1, kind="stable")[:, :k]
     gt_ids = np.asarray(idx._ids)[live][gt_pos]
     sweep = []
     for rr in rerank_grid:
@@ -328,7 +331,7 @@ def _calibration_block(idx, queries, k, rerank_grid):
         lat = (time.perf_counter() - t0) / len(q)
         rec = float(np.mean([len(set(a) & set(b)) / k for a, b in zip(ids, gt_ids)]))
         sweep.append({"rerank": int(rr), "recall": rec, "latency_us": 1e6 * lat})
-    return {"k": int(k), "n_queries": int(len(q)), "sweep": sweep}
+    return {"k": int(k), "n_queries": int(len(q)), "metric": metric, "sweep": sweep}
 
 
 def analyze(stmt: AnalyzeStmt) -> dict:
@@ -461,7 +464,7 @@ def explain(stmt: SelectStmt, catalog: dict) -> dict:
             )
         ]
     metric = catalog.get("metric")
-    want = {"COSINE": "cosine", "DOT": "cosine", "L2": "l2"}[stmt.simfn]
+    want = {"COSINE": "cosine", "DOT": "inner_product", "L2": "l2"}[stmt.simfn]
     if metric and metric != want:
         doc.setdefault("warnings", []).append(
             f"ORDER BY {stmt.simfn} but the index metric is {metric!r}: "

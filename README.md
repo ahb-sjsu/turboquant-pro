@@ -31,7 +31,8 @@ The latest **published** pre-release is **2.0.0a3** (scan kernel v3, bit widths 
 ```bash
 pip install turboquant-pro          # core (numpy only) + the `tqp` CLI
 pip install turboquant-pro[torch]   # + operator tracer (`tqp trace`)
-pip install turboquant-pro[fast]    # + AVX2 ADC kernel (pybind11)
+pip install turboquant-pro[fast]    # + pybind11; then build the AVX2 ADC kernel:
+python -m turboquant_pro._adc       #   (Linux g++ + OpenMP; no wheel ships it yet)
 pip install turboquant-pro[gpu]     # + CuPy CUDA 12.x
 pip install turboquant-pro[analysis]  # + readscope + the tqp-readscope bridge
                                     #   (blind read-operator measurement)
@@ -48,11 +49,13 @@ from turboquant_pro import PCAMatryoshka, ADCIndex
 pca = PCAMatryoshka(input_dim=768, output_dim=256)
 pca.fit(train_vectors)                                # fits in place; returns a PCAFitResult
 pipeline = pca.with_quantizer(bits=3)                 # PCA rotate/truncate + 3-bit TurboQuant
-index = ADCIndex(pipeline).add(corpus)                # compressed-domain index (100 B/vec: 256×3 bits + a 4-byte norm)
+index = ADCIndex(pipeline).add(corpus)                # compressed-domain index (100 B/vec counted: 256×3 bits + a 4-byte norm)
 
 ids, scores = index.search(queries, k=10)                          # single-pass, fast
 ids, scores = index.search(queries, k=10, rerank=5, originals=corpus, return_scores=True)  # exact rerank → ~0.9997
 ```
+
+**Counted bytes, RAM and files.** The 100 B/vec is the accounting the public comparison uses (codes packed at their width plus one norm). In RAM the index holds 3-bit codes in 4-bit slots plus two float32 norms, **136 B/vec** for this example. A `TQEIndex` file keeps the float32 originals by default for exact rerank, so it is larger than the input `.npy` (3,248 B/vec against 3,072 at 768-d, 20k rows, measured 2026-12-21); `keep_originals=False` (CLI `--no-originals`) stores 176 B/vec there, the codes plus the basis spread over the rows.
 
 `PCAMatryoshka.suggest_output_dim(corpus, target_variance=0.95)` picks the truncation dim from the data's spectrum. Two more ways to spend the same bytes:
 
@@ -79,7 +82,7 @@ from turboquant_pro import AutoConfig
 cache = AutoConfig.from_pretrained("llama-3-8b", target="balanced").build_cache()   # K4/V3
 ```
 
-`robust()` is one codebook that stays near-fp16 across every architecture tested (including high-GQA models where symmetric NF4 silently collapses). See the [KV keys finding](docs/KV_KEYS_FINDING.md).
+`robust()` uses the asym-NF4 key codebook, which stayed near-fp16 across every architecture tested (including high-GQA models where symmetric NF4 silently collapses). See the [KV keys finding](docs/KV_KEYS_FINDING.md). **What was measured is not exactly what ships** ([#365](https://github.com/ahb-sjsu/turboquant-pro/issues/365)): the LongBench numbers come from 4-bit keys in 32-token groups with 2% outliers, 4 fp16 sink tokens, a 128-token hot window, uniform 4-bit values, and the prefill quantized once with generated tokens left in fp16 ([`benchmarks/RESULTS_rope_offsets.md`](benchmarks/RESULTS_rope_offsets.md)). `robust()` and `TurboQuantCache` use per-block statistics, a 512-token hot window, no sink tokens, PolarQuant values, and quantize generated tokens too; that configuration has not yet been measured end to end against fp16.
 
 ## Choose your workflow
 

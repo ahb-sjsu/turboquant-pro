@@ -22,9 +22,11 @@ lossless. Older "cold" tokens are spilled into a compressed store using the ship
 quantizers (we do **not** reinvent them):
 
 * **keys**  -> :class:`turboquant_pro.per_channel_kv.PerChannelKV` with asymmetric
-  (zero-point) NF4 + ``outlier_frac`` dense-sparse fp16 outliers. This is the same
-  recipe as :meth:`TurboQuantKVCache.robust` and is the recommended robust default
-  for keys (ties NF4 on Llama/Mistral, recovers the Qwen2.5 collapse).
+  (zero-point) NF4 + ``outlier_frac`` dense-sparse fp16 outliers, the key codebook
+  of :meth:`TurboQuantKVCache.robust`. The codebook tied NF4 on Llama/Mistral and
+  recovered the Qwen2.5 collapse in a different setup (32-token groups, sink
+  tokens, 128-token hot window, prefill quantized once); this cache's own
+  configuration has not been measured end to end yet (issue #365).
 * **values** -> :class:`turboquant_pro.core.TurboQuantKV` (PolarQuant: random
   rotation + per-vector norm + Lloyd-Max), bit-packed, per-token.
 

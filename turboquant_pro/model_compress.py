@@ -427,12 +427,19 @@ class ModelCompressor:
             analysis = _analyze_matrix(name, all_acts, "activation")
             analyses.append(analysis)
 
-            # Head-wise analysis for attention layers
-            is_attn = any(t in name for t in ("q_proj", "k_proj", "v_proj", "o_proj"))
+            # Head-wise analysis of the per-head projections' outputs. Under GQA
+            # k_proj/v_proj emit n_kv_heads * head_dim channels, so the head count
+            # comes from head_dim, not num_attention_heads; o_proj's output mixes
+            # every head and has no per-head split (issue #366).
+            is_attn = any(t in name for t in ("q_proj", "k_proj", "v_proj"))
             if is_attn:
-                n_heads = getattr(self._model.config, "num_attention_heads", 0)
-                head_dim = all_acts.shape[1] // max(n_heads, 1)
-                if n_heads > 0 and head_dim > 0:
+                cfg = self._model.config
+                head_dim = getattr(cfg, "head_dim", None) or (
+                    getattr(cfg, "hidden_size", 0)
+                    // max(getattr(cfg, "num_attention_heads", 0) or 1, 1)
+                )
+                n_heads = all_acts.shape[1] // head_dim if head_dim else 0
+                if n_heads > 0 and n_heads * head_dim == all_acts.shape[1]:
                     for h_idx in range(n_heads):
                         start = h_idx * head_dim
                         end = start + head_dim

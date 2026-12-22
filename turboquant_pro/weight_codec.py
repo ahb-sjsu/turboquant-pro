@@ -190,17 +190,113 @@ def attention(model_type: str) -> str:
     return "eager" if model_type in EAGER_ONLY else "sdpa"
 
 
+# Where decoder layers live: plain causal LMs, then multimodal wrappers.
+_LAYER_PATHS = (
+    "model.layers",
+    "model.language_model.layers",
+    "language_model.model.layers",
+    "model.language_model.model.layers",
+)
+
+
+def decoder_layers(model) -> list:
+    """The decoder's layers, from the first of :data:`_LAYER_PATHS` the model has;
+    a model with none of them is refused by name, not with an AttributeError."""
+    for path in _LAYER_PATHS:
+        obj = model
+        for part in path.split("."):
+            obj = getattr(obj, part, None)
+            if obj is None:
+                break
+        if obj is not None:
+            return list(obj)
+    raise ValueError(
+        f"cannot find the decoder layers of {type(model).__name__} (tried "
+        f"{', '.join(_LAYER_PATHS)}); the weight pipeline supports decoder-only "
+        "models with Llama-style projections"
+    )
+
+
 def linear_modules(model) -> dict:
     """{name: nn.Linear} for every decoder projection, in layer order; the names a
     weight cost table and a weight plan use (``layers.<i>.self_attn.q_proj``)."""
     out = {}
-    for li, layer in enumerate(model.model.layers):
-        for part, holder in (("self_attn", layer.self_attn), ("mlp", layer.mlp)):
+    for li, layer in enumerate(decoder_layers(model)):
+        for part in ("self_attn", "mlp"):
+            holder = getattr(layer, part, None)
             for n in LINEAR:
                 m = getattr(holder, n, None)
                 if m is not None:
                     out[f"layers.{li}.{part}.{n}"] = m
     return out
+
+
+def coverage(model) -> dict:
+    """How much of the decoder's 2-D (linear) weight :func:`linear_modules` covers.
+
+    Fused projections (Phi-3's ``qkv_proj``), mixture-of-experts experts,
+    latent-attention projections and GPT-2's ``Conv1D`` are not among the
+    projections this pipeline encodes; they count here as uncovered, so a
+    caller can refuse instead of leaving them in full precision silently
+    (issue #366). Embeddings and the output head are outside the decoder layers
+    and not counted. Returns ``covered_params``, ``total_params``, ``fraction``
+    and ``uncovered`` (module paths inside a layer, digits replaced by ``*``).
+    """
+    import re
+
+    covered = {id(m.weight) for m in linear_modules(model).values()}
+    total = got = 0
+    uncovered = set()
+    for layer in decoder_layers(model):
+        for name, p in layer.named_parameters():
+            if p.ndim != 2:
+                continue
+            total += p.numel()
+            if id(p) in covered:
+                got += p.numel()
+            else:
+                uncovered.add(re.sub(r"\d+", "*", name.rsplit(".", 1)[0]))
+    return {
+        "covered_params": int(got),
+        "total_params": int(total),
+        "fraction": got / total if total else 0.0,
+        "uncovered": sorted(uncovered),
+    }
+
+
+def require_coverage(model, allow_partial: bool = False) -> dict:
+    """:func:`coverage`, refusing a model with uncovered linear weights unless
+    ``allow_partial`` (then they stay in full precision, as reported)."""
+    cov = coverage(model)
+    if cov["uncovered"] and not allow_partial:
+        raise ValueError(
+            f"the weight pipeline covers {cov['fraction']:.1%} of this model's "
+            f"decoder linear weights; not covered: {', '.join(cov['uncovered'][:6])}"
+            " (fused, mixture-of-experts and latent-attention projections are not "
+            "supported yet; pass allow_partial=True to leave them in full precision)"
+        )
+    return cov
+
+
+#: How :func:`checkpoint_fingerprint` hashes the base weights a TQPW file is for.
+FINGERPRINT = "sha256 over each planned matrix's name, shape and bfloat16 bytes"
+
+
+def checkpoint_fingerprint(modules: dict) -> str:
+    """A hash of the weights the plan overwrites, taken before encoding. A TQPW
+    file records it so that decoding onto a different checkpoint of the same
+    shape (a fine-tune) is refused, not silently applied. Hashing bfloat16 gives
+    a bfloat16 or float16 checkpoint the same fingerprint whether it is loaded
+    in float16, bfloat16 or float32 (barring values outside float16's range); a
+    float32 checkpoint should be decoded in the dtype it was encoded in, since
+    rounding it through float16 first can change a bfloat16 value."""
+    h = hashlib.sha256()
+    for name, mod in modules.items():
+        w = mod.weight.detach().to(torch.bfloat16).cpu().contiguous()
+        h.update(name.encode("utf-8"))
+        h.update(repr(tuple(w.shape)).encode("ascii"))
+        h.update(w.view(torch.int16).numpy().tobytes())
+    return h.hexdigest()
 
 
 def calibration_windows(tok, text: str, n: int = N_CALIB, seq: int = SEQ) -> list:
@@ -283,12 +379,22 @@ def _packed(name: str, enc: tuple, bits: int) -> tuple:
     return pm, PW.grid_rounding(pm, q, st)
 
 
-def apply_packed(model, matrices: list) -> None:
+def apply_packed(
+    model, matrices: list, fingerprint: str | None = None, allow_partial: bool = False
+) -> None:
     """Write stored matrices (``packed_weights.PackedMatrix``) into ``model``, decoded
-    and cast to its dtype; refused unless they are exactly its planned matrices."""
+    and cast to its dtype; refused unless they are exactly its planned matrices,
+    and, given the ``fingerprint`` the file recorded, unless ``model`` holds the
+    base weights they were encoded from."""
+    require_coverage(model, allow_partial)
     mods = linear_modules(model)
     got = {m.name: m for m in matrices}
     check_plan({"bits": {n: m.bits for n, m in got.items()}}, mods)
+    if fingerprint is not None and checkpoint_fingerprint(mods) != fingerprint:
+        raise ValueError(
+            "these packed weights were encoded from a different checkpoint: the "
+            "model's planned matrices do not match the file's base fingerprint"
+        )
     for n, mod in mods.items():
         if tuple(got[n].shape) != tuple(mod.weight.shape):
             raise ValueError(f"{n}: stored {got[n].shape}, model {mod.weight.shape}")
@@ -317,7 +423,12 @@ def check_plan(plan: dict, modules: dict) -> dict:
 
 @torch.no_grad()
 def encode_model(
-    model, plan: dict, calib: list | None, codec: str = "gptq", log=None
+    model,
+    plan: dict,
+    calib: list | None,
+    codec: str = "gptq",
+    log=None,
+    allow_partial: bool = False,
 ) -> dict:
     """Write ``plan``'s widths into ``model`` in place with ``codec``; return a summary.
     Its ``packed`` holds every matrix's stored form (``packed_weights``) in model
@@ -330,11 +441,13 @@ def encode_model(
     width in ``LEVELS``, as in the harness, and the planned width is kept."""
     if codec not in CODECS:
         raise ValueError(f"unknown codec {codec!r}; expected one of {CODECS}")
+    cov = require_coverage(model, allow_partial)
     mods = linear_modules(model)
     bits = check_plan(plan, mods)
     if codec == "gptq" and not calib:
         raise ValueError("gptq needs calibration windows")
-    layers = list(model.model.layers)
+    base = checkpoint_fingerprint(mods)
+    layers = decoder_layers(model)
     groups = [
         list(range(s, min(len(layers), s + GROUP_LAYERS)))
         for s in range(0, len(layers), GROUP_LAYERS)
@@ -373,6 +486,8 @@ def encode_model(
     worst = max(rounding, key=lambda n: rounding[n]["max_steps"])
     return {
         "codec": codec,
+        "coverage": cov,
+        "base_fingerprint": {"method": FINGERPRINT, "sha256": base},
         "matrices": len(bits),
         "bits_histogram": {str(b): n for b, n in sorted(hist.items())},
         "packed": [packed[n] for n in mods],

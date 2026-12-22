@@ -42,7 +42,12 @@ DEFAULT_PREFIX = "tqp.shard"
 
 async def _default_connect(nats_url: str):
     """Open a real NATS connection (lazy import so ``nats`` stays optional)."""
-    import nats  # noqa: PLC0415 — optional dep, imported only when actually connecting
+    try:
+        import nats  # noqa: PLC0415 — optional dep, imported only when connecting
+    except ImportError as e:
+        raise ImportError(
+            "the NATS transport needs nats-py: pip install 'turboquant-pro[nats]'"
+        ) from e
 
     return await nats.connect(
         nats_url, max_reconnect_attempts=-1, reconnect_time_wait=2

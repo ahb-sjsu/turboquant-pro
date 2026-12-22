@@ -38,7 +38,16 @@ UTF-8 JSON with sorted keys and no insignificant whitespace. Required fields:
 | `grid`, `decode` | human-readable restatements of this spec |
 
 Writers may add fields. `tqp plan encode-weights` adds `codec`, `model_path`,
-`plan_sha256` and `cost_table_hash`. `in` is a multiple of 128 and `bits` is in 1..8.
+`plan_sha256`, `cost_table_hash` and `base_fingerprint`. `in` is a multiple of 128 and
+`bits` is in 1..8.
+
+`base_fingerprint` is `{"method", "sha256"}`: the SHA-256 of the base checkpoint's
+planned matrices, taken before encoding, over each matrix in section order as its name
+(UTF-8), its shape as Python's `repr` of an int tuple (ASCII, e.g. `(256, 128)`), and its
+weights cast to bfloat16, row-major little-endian. `tqp plan decode-weights` recomputes
+it on the checkpoint it is given and refuses a mismatch, so packed weights are not
+silently applied to a different checkpoint of the same shape (a fine-tune). Files
+written before this field decode with a warning that the checkpoint is unconfirmed.
 
 ## Codes: `c<i>`
 

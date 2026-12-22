@@ -37,8 +37,11 @@ logger = logging.getLogger(__name__)
 
 try:
     from .core import TurboQuantKVCache
-except ImportError:
+
+    _CORE_IMPORT_ERROR = None
+except ImportError as _e:  # a broken install; reported when the cache is built
     TurboQuantKVCache = None  # type: ignore[assignment,misc]
+    _CORE_IMPORT_ERROR = _e
 
 
 # ---------------------------------------------------------------------------
@@ -91,9 +94,9 @@ class TurboQuantKVManager:
     ) -> None:
         if TurboQuantKVCache is None:
             raise ImportError(
-                "TurboQuantKVCache not available. "
-                "Install turboquant-pro: pip install turboquant-pro"
-            )
+                f"turboquant_pro.core failed to import ({_CORE_IMPORT_ERROR}); "
+                "reinstall turboquant-pro"
+            ) from _CORE_IMPORT_ERROR
 
         self._n_layers = n_layers
         self._n_kv_heads = n_kv_heads

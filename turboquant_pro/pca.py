@@ -102,6 +102,27 @@ class PCACompressedEmbedding:
         return self.pca_dim * 4
 
 
+#: Inputs up to this many elements are fitted from one float64 copy (results
+#: unchanged); larger ones stream (:func:`_streamed_moments`).
+_FIT_IN_ONE_PIECE = 1 << 26
+_FIT_BLOCK_ROWS = 65536
+
+
+def _streamed_moments(X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Mean and sample covariance of ``X``'s rows in float64, one block of rows
+    at a time, without a float64 copy of ``X``."""
+    n, d = X.shape
+    total = np.zeros(d, dtype=np.float64)
+    for s in range(0, n, _FIT_BLOCK_ROWS):
+        total += X[s : s + _FIT_BLOCK_ROWS].sum(axis=0, dtype=np.float64)
+    mean = total / n
+    cov = np.zeros((d, d), dtype=np.float64)
+    for s in range(0, n, _FIT_BLOCK_ROWS):
+        block = np.asarray(X[s : s + _FIT_BLOCK_ROWS], dtype=np.float64) - mean
+        cov += block.T @ block
+    return mean, cov / (n - 1)
+
+
 class PCAMatryoshka:
     """PCA-Matryoshka dimension reduction for embeddings.
 
@@ -171,7 +192,7 @@ class PCAMatryoshka:
         Raises:
             ValueError: If X has wrong shape.
         """
-        X = np.asarray(X, dtype=np.float64)
+        X = np.asarray(X)
         if X.ndim != 2 or X.shape[1] != self.input_dim:
             raise ValueError(f"Expected shape (n, {self.input_dim}), got {X.shape}")
 
@@ -182,12 +203,17 @@ class PCAMatryoshka:
                 f"{self.output_dim} components, got {n}"
             )
 
-        # Center
-        mean = X.mean(axis=0)
-        X_centered = X - mean
-
-        # Covariance (use float64 for numerical stability)
-        cov = (X_centered.T @ X_centered) / (n - 1)
+        if X.size <= _FIT_IN_ONE_PIECE:
+            # Center and covariance in float64 for numerical stability
+            X = np.asarray(X, dtype=np.float64)
+            mean = X.mean(axis=0)
+            X_centered = X - mean
+            cov = (X_centered.T @ X_centered) / (n - 1)
+        else:
+            # A float64 copy of a large input is 2x (from float32) its size: 16 GB
+            # for 1M x 1024 (issue #377). Accumulate the same float64 statistics
+            # over row blocks instead; memory is one block plus a d x d matrix.
+            mean, cov = _streamed_moments(X)
 
         # Eigen-decomposition (symmetric, so use eigh for speed + stability)
         eigenvalues, eigenvectors = np.linalg.eigh(cov)

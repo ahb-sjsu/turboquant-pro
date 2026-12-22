@@ -60,8 +60,17 @@ fast = ["pybind11>=2.10"]
 torch = ["torch>=2.0"]
 # yaml powers `tqp replay` (reads claims.yaml). Lazy: core install stays numpy-only.
 yaml = ["pyyaml>=6"]
+# Hugging Face models: TurboQuantCache, `tqp plan encode-weights` / `decode-weights`
+# (accelerate is what transformers needs to load with a device map).
+hf = ["torch>=2.0", "transformers", "accelerate"]
+# `tqp console`: process readings (psutil) and the vector window (matplotlib).
+console = ["psutil", "matplotlib"]
+redis = ["redis"]
 dev = ["pytest>=7.0", "pytest-cov>=4.0", "black==26.1.0", "ruff==0.14.8", "pybind11>=2.10", "pyyaml>=6", "jsonschema>=4.0"]
-all = ["cupy-cuda12x", "psycopg2-binary>=2.9", "nats-py>=2.0", "faiss-cpu>=1.7", "pybind11>=2.10", "torch>=2.0", "pyyaml>=6"]
+# Everything that installs on Linux, Windows and macOS alike: CuPy is skipped on
+# macOS (no CUDA wheels), and vllm (Linux + CUDA only) and the analysis stack
+# stay their own extras.
+all = ["cupy-cuda12x; sys_platform != 'darwin'", "psycopg2-binary>=2.9", "nats-py>=2.0", "faiss-cpu>=1.7", "pybind11>=2.10", "torch>=2.0", "pyyaml>=6", "duckdb>=1.0", "pyarrow>=14", "transformers", "accelerate", "psutil", "matplotlib", "redis"]
 
 [project.scripts]
 turboquant-pro = "turboquant_pro.autotune:main"

@@ -148,3 +148,34 @@ def test_select_certify_attaches_certificate(small_index):
     stmt = parse(f"SELECT id FROM '{path}' LIMIT 5 WITH (CERTIFY)")
     doc = execute(stmt, q, catalog=None)
     assert "certificate" in doc and "tau_floor" in doc["certificate"]
+
+
+@pytest.mark.parametrize("metric", ["inner_product", "l2"])
+def test_calibration_ground_truth_is_the_index_metric(tmp_path, metric):
+    """Issue #377: the calibration's ground truth was a cosine top-k whatever the
+    index metric. With rows of very different norms, the inner-product and L2
+    neighbours differ from the cosine ones, and exact rerank must reach them."""
+    from turboquant_pro.index import TQEIndex
+    from turboquant_pro.query import _calibration_block
+
+    rng = np.random.default_rng(1)
+    x = rng.standard_normal((400, 32)).astype(np.float32)
+    x *= rng.uniform(0.2, 5.0, (400, 1)).astype(np.float32)  # norms that matter
+    q = rng.standard_normal((15, 32)).astype(np.float32)
+    idx = TQEIndex.create(x, bits=4, keep_originals=True, metric=metric)
+    calib = _calibration_block(idx, q, 10, [400])  # rerank everything: exact
+    assert calib["metric"] == metric
+    assert calib["sweep"][-1]["recall"] == pytest.approx(1.0)
+
+
+def test_order_by_dot_matches_an_inner_product_index(small_index, tmp_path):
+    from turboquant_pro.index import TQEIndex
+
+    _, x, q = small_index
+    path = str(tmp_path / "ip.tqe")
+    TQEIndex.create(x, bits=4, keep_originals=True, metric="inner_product").save(path)
+    catalog = analyze(AnalyzeStmt(index=path, options={"SAMPLE": 600}))
+    doc = explain(
+        parse(f"EXPLAIN SELECT id FROM '{path}' ORDER BY DOT(:q) LIMIT 10"), catalog
+    )
+    assert not any("index metric" in w for w in doc.get("warnings", []))

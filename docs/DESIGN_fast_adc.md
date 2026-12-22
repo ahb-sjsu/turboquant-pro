@@ -30,8 +30,9 @@ stage recovers the ranking, and both halves of that are measured.
 
 ## 1. Problem & success criteria
 
-turboquant-pro wins recall and compression (beats RaBitQ, ties OPQ at ~30×) but
-its compressed search is a slow scan:
+turboquant-pro's recall at matched bytes is competitive (the preregistered public
+comparison scored *beats RaBitQ* MIXED and *ties OPQ* MIXED at ~30×, see
+`benchmarks/RESULTS_rabitq_public.md`), but its compressed search is a slow scan:
 
 | path | qps @199k | why |
 |---|---:|---|

@@ -6,6 +6,15 @@ Harness: [`lb_keys_4bit.py`](lb_keys_4bit.py). Three legs on Llama-3.2-3B over
 
 **Run:** Colab (`unsloth/Llama-3.2-3B`, `NB_N=100`).
 
+> **Correction (2026-12-21, issue #365).** The harness quantizes whatever block each
+> cache update brings. The prompt arrives as one block and was quantized, but each
+> decode step brings a one-token block. With `outlier_frac=0.02` the quantizer keeps at
+> least one outlier per channel, so in a one-token block every entry was stored as
+> fp16: the per-channel arm quantized the prompt's keys only. The NVFP4 arm also
+> quantized the 32 generated tokens. The two arms were therefore not treated alike in
+> the generated tokens. How much that moved the F1 gap was not measured; the run has
+> not been repeated.
+
 ## Pre-registered prediction
 
 From the code-space result — per-channel asym-NF4 beat NVFP4 block-16 by ~2.2×

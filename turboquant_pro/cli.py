@@ -1398,6 +1398,7 @@ def _cmd_plan_encode_weights(args: argparse.Namespace) -> int:
             "model_path": args.model_path,
             "plan_sha256": hashlib.sha256(raw).hexdigest(),
             "cost_table_hash": plan.get("cost_table_hash"),
+            "base_fingerprint": summary["base_fingerprint"],
         },
     )
     if args.save_model:
@@ -1481,7 +1482,17 @@ def _cmd_plan_decode_weights(args: argparse.Namespace) -> int:
     try:
         meta, packed = PW.read(args.packed)
         model = _load_causal_lm(args.model_path, args.device, args.dtype)
-        C.apply_packed(model, packed)
+        base = meta.get("base_fingerprint") or {}
+        if base.get("method") not in (None, C.FINGERPRINT):
+            raise ValueError(f"unknown base fingerprint method {base.get('method')!r}")
+        if not base:
+            print(
+                "plan decode-weights: this file predates checkpoint fingerprints; "
+                f"it cannot confirm {args.model_path} is the checkpoint it was "
+                "encoded from",
+                file=sys.stderr,
+            )
+        C.apply_packed(model, packed, fingerprint=base.get("sha256"))
     except (OSError, ValueError) as e:  # IndexCorruptionError is a ValueError
         print(f"plan decode-weights: {e}", file=sys.stderr)
         return 2
@@ -4583,7 +4594,8 @@ def _cmd_console(args: argparse.Namespace) -> int:
             import matplotlib  # noqa: F401
         except ImportError:
             print(
-                "console: --style vector needs matplotlib (pip install matplotlib)",
+                "console: --style vector needs matplotlib "
+                "(pip install 'turboquant-pro[console]')",
                 file=sys.stderr,
             )
             return 2

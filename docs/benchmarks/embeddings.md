@@ -18,7 +18,7 @@ At **32× compression**, recall@10 on real LaBSE / multilingual-Gutenberg embedd
 | OPQ | 0.780 | 0.999 | 632 s |
 | **turboquant-pro** | **0.784** | **0.9992** | **31 s** |
 
-Beats the 2024 binary-quant SOTA (RaBitQ) at both operating points and ties OPQ at **4–20× lower index-build cost** — and this holds at 1M scale (0.989 +rerank, tying OPQ).
+On this corpus it scored above RaBitQ at both operating points and tied OPQ at **4–20× lower index-build cost**, and this held at 1M scale (0.989 +rerank, tying OPQ). This is one corpus. The preregistered comparison across six public arms scored *beats RaBitQ* **MIXED** and *ties OPQ* **MIXED** (README, "RaBitQ comparison"; `benchmarks/RESULTS_rabitq_public.md`); read this table as that one arm, not as a general win.
 
 **15-method comparison on BGE-M3 (1024-dim, 2.4M vectors)** — *single-pass, no rerank* (the reranked frontier is the next table):
 

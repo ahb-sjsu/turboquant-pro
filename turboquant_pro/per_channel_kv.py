@@ -134,7 +134,8 @@ class CompressedPerChannelKV:
     nf4_mean: np.ndarray | None = None  # float32 (B,H,D) per-channel mean (asym only)
     original_dtype: np.dtype = field(default_factory=lambda: np.dtype("float32"))
     # dense-and-sparse outliers (kept fp16); None when outlier_frac == 0
-    outlier_idx: np.ndarray | None = None  # int32 flat indices into (B,H,S,D)
+    # flat indices into (B,H,S,D): int32, or int64 past 2**31 - 1 elements
+    outlier_idx: np.ndarray | None = None
     outlier_val: np.ndarray | None = None  # float16 original values at those indices
     # asym-NF4 zero-point mode metadata (see PerChannelKV ``zero_point``):
     #   "calibrated" -- nf4_mean is the full (B,H,D) array (legacy layout);
@@ -307,9 +308,15 @@ class PerChannelKV:
         return geom.averaged_rotation(b, start, n)
 
     def _outliers(self, x: np.ndarray):
-        """Per-channel top-``outlier_frac`` magnitude indices/values (dense-sparse)."""
+        """Per-channel top-``outlier_frac`` magnitude entries (dense-sparse):
+        ``(flat indices, fp16 values, mask)``, all ``None`` without outliers.
+
+        The dense codebook is then fit to the inliers only (the mask), as
+        KVQuant does: outliers are stored exactly, so letting them set the
+        range would only coarsen the grid for everything else (issue #363).
+        """
         if self.outlier_frac <= 0.0:
-            return None, None
+            return None, None, None
         B, H, S, D = x.shape
         k = max(1, int(round(S * self.outlier_frac)))
         if k >= S:
@@ -318,9 +325,44 @@ class PerChannelKV:
             absx = np.abs(x)
             kth = np.partition(absx, S - k, axis=2)[:, :, S - k : S - k + 1, :]
             mask = absx >= kth
-        idx = np.flatnonzero(mask).astype(np.int32)
+        # int32 halves the index cost; a block past 2**31 - 1 elements needs int64
+        itype = np.int32 if x.size <= np.iinfo(np.int32).max else np.int64
+        idx = np.flatnonzero(mask).astype(itype)
         val = x.reshape(-1)[idx].astype(np.float16)
-        return idx, val
+        return idx, val, mask
+
+    @staticmethod
+    def _inlier_min_max(x: np.ndarray, mask):
+        """Per-channel (min, max) over tokens, outliers excluded; a channel with
+        no inliers falls back to all of its entries."""
+        if mask is None:
+            return x.min(axis=2, keepdims=True), x.max(axis=2, keepdims=True)
+        mn = np.where(mask, np.inf, x).min(axis=2, keepdims=True)
+        mx = np.where(mask, -np.inf, x).max(axis=2, keepdims=True)
+        empty = ~np.isfinite(mn)
+        if empty.any():
+            mn = np.where(empty, x.min(axis=2, keepdims=True), mn)
+            mx = np.where(empty, x.max(axis=2, keepdims=True), mx)
+        return mn, mx
+
+    @staticmethod
+    def _inlier_mean(x: np.ndarray, mask) -> np.ndarray:
+        """Per-channel mean over tokens, outliers excluded, ``(B,H,D)``."""
+        if mask is None:
+            return x.mean(axis=2)
+        n = (~mask).sum(axis=2)
+        tot = np.where(mask, 0.0, x).sum(axis=2)
+        return np.where(n > 0, tot / np.maximum(n, 1), x.mean(axis=2)).astype(
+            np.float32
+        )
+
+    @staticmethod
+    def _inlier_absmax(a: np.ndarray, mask) -> np.ndarray:
+        """Per-channel max of ``|a|`` over tokens, outliers excluded, ``(B,H,D)``."""
+        absa = np.abs(a)
+        if mask is None:
+            return absa.max(axis=2)
+        return np.where(mask, 0.0, absa).max(axis=2)
 
     def compress(
         self,
@@ -332,17 +374,22 @@ class PerChannelKV:
 
         ``position_start`` is the absolute position of the block's first token
         (0 for a prefill block); used only by ``zero_point="bias"``.
+
+        Statistics are per channel over the block's tokens, so a block of very
+        few tokens is close to stored exactly: one token's channel range is the
+        token, and with ``outlier_frac > 0`` at least one entry per channel is
+        kept in fp16. Compress many tokens at once (the caches here use blocks of
+        half the hot window).
         """
         x = np.asarray(x, dtype=np.float32)
         if x.ndim != 4:
             raise ValueError(f"expected (B,H,S,D), got shape {x.shape}")
         shape = x.shape
         B, H, S, D = shape
-        outlier_idx, outlier_val = self._outliers(x)
+        outlier_idx, outlier_val, inl_mask = self._outliers(x)
 
         if not self.nuq:
-            mn = x.min(axis=2, keepdims=True)
-            mx = x.max(axis=2, keepdims=True)
+            mn, mx = self._inlier_min_max(x, inl_mask)
             scale = np.maximum(mx - mn, 1e-8) / self.qmax
             idx = np.clip(np.round((x - mn) / scale), 0, self.qmax).astype(np.uint8)
             packed_idx = _pack_indices(idx, self.bits) if packed else idx
@@ -378,21 +425,21 @@ class PerChannelKV:
                 zp_mode, zp_theta = "bias", self.rope_theta
             elif self.zero_point == "sparse":
                 dc = self.dc_channel_mask(self.rope_theta, D, S, self.rope)  # (D,)
-                mu = x.mean(axis=2) * dc[None, None, :]  # (B,H,D), zero off-DC
+                mu = self._inlier_mean(x, inl_mask) * dc[None, None, :]  # zero off-DC
                 # store only the DC channels: the mask is config-derived at decode
                 nf4_mean = mu[:, :, dc].astype(np.float32)  # (B,H,n_dc)
                 zp_mode, zp_theta = "sparse", self.rope_theta
             else:
-                mu = x.mean(axis=2)  # (B,H,D) per-channel DC offset
+                mu = self._inlier_mean(x, inl_mask)  # (B,H,D) per-channel DC offset
                 nf4_mean = mu.astype(np.float32)
             xc = x - mu[:, :, None, :]
-            amax = np.maximum(np.abs(xc).max(axis=2), 1e-8)  # (B,H,D)
+            amax = np.maximum(self._inlier_absmax(xc, inl_mask), 1e-8)  # (B,H,D)
             cent = (mu[..., None] + amax[..., None] * _NF4[None, None, None, :]).astype(
                 np.float32
             )
             nf4_scale = amax.astype(np.float32)
         elif self.nf4:
-            amax = np.maximum(np.abs(x).max(axis=2), 1e-8)  # (B,H,D)
+            amax = np.maximum(self._inlier_absmax(x, inl_mask), 1e-8)  # (B,H,D)
             cent = (amax[..., None] * _NF4[None, None, None, :]).astype(np.float32)
             nf4_scale = amax.astype(np.float32)
         elif self.calibrated_levels is not None:
@@ -413,7 +460,11 @@ class PerChannelKV:
             cent = np.ascontiguousarray(cent, dtype=np.float32)
         else:
             qs = np.linspace(0.0, 1.0, 2**self.bits, dtype=np.float32)
-            cent = np.moveaxis(np.quantile(x, qs, axis=2), 0, -1).astype(np.float32)
+            if inl_mask is None or inl_mask.all(axis=2).any():
+                q_src = np.quantile(x, qs, axis=2)
+            else:
+                q_src = np.nanquantile(np.where(inl_mask, np.nan, x), qs, axis=2)
+            cent = np.moveaxis(q_src, 0, -1).astype(np.float32)
         xe = np.moveaxis(x, 2, -1)  # (B,H,D,S)
         idx_bhds = (
             np.abs(xe[..., None, :] - cent[..., :, None])

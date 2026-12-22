@@ -718,12 +718,23 @@ class AutoConfig:
         self,
         seq_len: int | None = None,
         original_dtype: str = "float16",
+        hot_window: int = 512,
+        robust: bool = True,
+        outlier_frac: float = 0.02,
+        has_k_bias: bool = False,
     ) -> dict[str, float]:
-        """Estimate KV cache memory for this model configuration.
+        """Estimate KV cache memory for the cache :meth:`build_cache` builds
+        with the same arguments: per-channel keys in blocks of half the hot
+        window, each with its fp32 scale and mean per channel (the scale
+        alone with the ``"bias"`` zero-point), ``outlier_frac`` of key
+        entries kept exactly (robust mode), PolarQuant values, and the hot
+        window in fp16.
 
         Args:
             seq_len: Context length.  Defaults to ``max_seq_len``.
             original_dtype: Original storage dtype.
+            hot_window, robust, outlier_frac: as in :meth:`build_cache`.
+            has_k_bias: whether ``build_cache`` gets the layer's k_proj bias.
 
         Returns:
             Dict with ``original_gb``, ``compressed_gb``, ``ratio``,
@@ -734,6 +745,12 @@ class AutoConfig:
         if seq_len is None:
             seq_len = self.max_seq_len
 
+        zp = self.resolve_key_zero_point(has_k_bias) if robust else "calibrated"
+        # The cache's flush policy: past hot_window tokens it compresses the
+        # oldest (hot_window + 1) // 2 as one block, so the hot window cycles.
+        w = max(int(hot_window), 0)
+        block = max((w + 1) // 2, 1)
+        hot = seq_len if seq_len <= w else (w + 1 - block) + (seq_len - w - 1) % block
         return TurboQuantKV.estimate_memory(
             n_layers=self.n_layers,
             n_kv_heads=self.n_kv_heads,
@@ -743,6 +760,10 @@ class AutoConfig:
             value_bits=self.value_bits,
             bit_packed=True,
             original_dtype=original_dtype,
+            key_block_tokens=block,
+            key_outlier_frac=outlier_frac if robust else 0.0,
+            key_meta_bytes=4 if zp == "bias" else 8,
+            hot_tokens=hot,
         )
 
     # ------------------------------------------------------------------ #

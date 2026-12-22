@@ -194,7 +194,7 @@ class RedisCacheBackend(CacheBackend):
         except ImportError as exc:
             raise ImportError(
                 "The 'redis' package is required for RedisCacheBackend. "
-                "Install it with: pip install redis"
+                "Install it with: pip install 'turboquant-pro[redis]'"
             ) from exc
 
         self._client = redis_client

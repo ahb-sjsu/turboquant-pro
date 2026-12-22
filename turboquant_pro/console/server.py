@@ -205,7 +205,7 @@ def _process_readings() -> list:
     try:
         import psutil
     except ImportError:
-        why = "psutil not installed (pip install psutil)"
+        why = "psutil not installed (pip install 'turboquant-pro[console]')"
         return [
             reading("process.cpu_percent", None, reason=why),
             reading("process.rss_mb", None, reason=why),

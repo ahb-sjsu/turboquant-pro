@@ -118,6 +118,50 @@
   Qwen3 8B and Phi-2, and gives Gemma 2 and Mistral 7B v0.1 their 4096-token sliding windows. All of
   these values come from the published `config.json` files. `quantize_weight_rows` refuses `bits=1`,
   which divided by zero.
+- **Key outliers now narrow the range** (#363). `PerChannelKV` fitted each channel's scale, mean and
+  range on the whole block, outliers included, and only overwrote the outliers at decode. The other 98%
+  got the codes they would have had without outlier handling, at about one extra bit per element. The dense
+  range and mean now come from the inliers, as in KVQuant, for every codebook (asym-NF4, NF4, uniform,
+  quantile). The flat outlier index widens to int64 past 2^31 elements per block. `estimate_memory` (and so
+  `AutoConfig.summary` and `kv_plan.json`) costs what `build_cache` stores: per-channel key metadata per
+  block, outliers at 6 bytes each, and the hot window in the model's dtype, following the cache's flush
+  cycle. A test holds the estimate to within 10% of `memory_stats()`.
+- **A stale or missing ADC kernel is no longer silent** (#374, in part). The compiled kernel is built in the
+  package directory, outside pip's record, so it can outlive an upgrade. `_adc.load()` now refuses a kernel
+  whose `VERSION` is not this release's and says why. A search that asked for the kernel and ran on the
+  numpy reference warns once per process and reason (`KernelFallbackWarning`). The README no longer says
+  `[fast]` installs the kernel: it installs pybind11, and `python -m turboquant_pro._adc` builds the kernel
+  (Linux g++). Shipping the kernel in wheels is still open.
+- **What the KV benchmarks measured is now stated next to what ships** (#365, docs). The README and
+  `TurboQuantCache` say the LongBench key numbers came from a different configuration (32-token groups,
+  4 fp16 sink tokens, a 128-token hot window, uniform 4-bit values, prefill quantized once) than
+  `robust()` ships, and that the shipped one has not been measured end to end against fp16.
+  `RESULTS_lb_keys_4bit.md` notes that its harness's 1-token decode blocks were stored as fp16 in the
+  per-channel arm.
+- **The weight pipeline says what it covers** (#366). `encode_model` and `apply_packed` refuse a model
+  whose decoder has linear weights outside the Llama-style projections (fused `qkv_proj` or
+  `gate_up_proj`, mixture-of-experts experts, latent attention, GPT-2's `Conv1D`), instead of leaving
+  them in full precision silently. A Phi-3 model, with its fused projections, is refused, for example.
+  `allow_partial=True` opts in, and `weight_codec.coverage(model)` reports the fraction and the modules.
+  Decoder layers are also found inside multimodal wrappers (`model.language_model.layers` and two other
+  paths), and a model without any is refused by name instead of an `AttributeError`. TQPW files record a
+  `base_fingerprint` of the planned matrices (SHA-256 over their bfloat16 bytes, specified in
+  `PACKED_WEIGHTS_SPEC.md`), and `tqp plan decode-weights` refuses a checkpoint that does not match it,
+  such as a fine-tune of the same shape. Older files decode with a warning. `ModelCompressor`'s per-head
+  analysis now splits `k_proj` and `v_proj` by `head_dim`, so GQA heads are not miscounted, and no
+  longer splits `o_proj`, whose output mixes every head.
+- **Byte counts, memory and stale claims** (#377). The README says what the 100 B/vec example holds:
+  100 B counted, 136 B in RAM (3-bit codes in 4-bit slots, two norms), and a default `TQEIndex` file
+  larger than the input `.npy` because it keeps the float32 originals for rerank (3,248 against 3,072
+  B/vec at 768-d; 176 with `keep_originals=False`). `PCAMatryoshka.fit` on more than 2^26 elements
+  accumulates its float64 mean and covariance over row blocks instead of copying the whole input to
+  float64 (16 GB for 1M x 1024). Smaller inputs are fitted as before. Two docs that still said "beats
+  RaBitQ" now point to the preregistered verdict (MIXED). `examples/basic_usage.py` uses per-channel
+  keys and checks the attention softmax (KL, top-k) instead of reconstruction cosine. `tqp query`
+  calibrates recall against the index's own metric, and `ORDER BY DOT` matches an inner-product index.
+  New extras: `[hf]` (torch, transformers, accelerate), `[console]` (psutil, matplotlib) and `[redis]`.
+  `[all]` skips CuPy on macOS and adds duckdb, pyarrow, transformers, accelerate, psutil, matplotlib
+  and redis. Optional-dependency errors name the extra to install.
 
 ### 2026-11-28: `tqp plan leakage` reads its verdict against a noise floor
 - The holder is estimated from a sample, and an estimated holder always shows a little information. The first

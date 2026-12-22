@@ -418,7 +418,7 @@ class ADCIndex:
     def _fallback_reason(self) -> str | None:
         """Why ``mode="fast"`` runs the reference scorer here (None: it does not)."""
         if self._kernel is None:
-            return "no compiled kernel is built"
+            return _adc.unavailable_reason() or "no compiled kernel is built"
         if not self._kernel_scan():
             return (
                 f"the kernel does not scan this index (metric {self._metric}, "
@@ -833,10 +833,13 @@ class ADCIndex:
             first_stage = _scorer.KERNEL_UINT8
         else:
             first_stage = self.kernel_scorer
+        fallback = self._fallback_reason() if mode == _scorer.FAST else None
+        if fallback is not None and path == "numpy":
+            _adc.warn_fallback(fallback)
         self.last_scorer = _scorer.provenance(
             mode,
             first_stage,
-            self._fallback_reason() if mode == _scorer.FAST else None,
+            fallback,
             kernel=self._kernel,
             rerank_width=kk if (rerank and originals is not None) else 0,
             rerank_basis="originals",

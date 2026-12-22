@@ -767,11 +767,23 @@ class TurboQuantKV:
         value_bits: int | None = None,
         original_dtype: str = "float16",
         bit_packed: bool = False,
+        *,
+        key_block_tokens: int | None = None,
+        key_outlier_frac: float = 0.0,
+        key_meta_bytes: int = 8,
+        hot_tokens: int = 0,
     ) -> dict[str, float]:
         """Estimate KV cache memory for a given model configuration.
 
         Supports asymmetric K/V bit allocation via *key_bits* and
-        *value_bits*.
+        *value_bits*. By default keys are costed like values (codes plus a
+        4-byte norm per vector). Pass ``key_block_tokens`` to cost
+        per-channel keys as :class:`TurboQuantKVCache` stores them (issue
+        #363): codes, ``key_meta_bytes`` of fp32 metadata per channel per
+        block (scale and mean: 8), and ``key_outlier_frac`` of entries kept
+        exactly at 6 bytes each (int32 index + fp16 value). ``hot_tokens``
+        of the sequence are counted uncompressed, in ``original_dtype`` (the
+        cache's hot window).
 
         Args:
             n_layers: Number of transformer layers.
@@ -785,28 +797,48 @@ class TurboQuantKV:
             bit_packed: If True, estimate with ideal bit-packing
                 (b bits per coordinate).  If False (default), estimate
                 with uint8 storage (1 byte per coordinate).
+            key_block_tokens: tokens per per-channel key block (the cache
+                compresses half its hot window at a time); ``None`` costs
+                keys like values.
+            key_outlier_frac: fraction of key entries kept exactly.
+            key_meta_bytes: metadata bytes per channel per key block.
+            hot_tokens: tokens held uncompressed.
 
         Returns:
             Dict with keys ``original_gb``, ``compressed_gb``,
-            ``ratio``, ``saved_gb``.
+            ``ratio``, ``saved_gb``, and the unrounded ``original_bytes``
+            and ``compressed_bytes``.
         """
         kb = key_bits if key_bits is not None else bits
         vb = value_bits if value_bits is not None else bits
         dtype_bytes = 2 if original_dtype == "float16" else 4
 
         n_elements_per_tensor = n_layers * n_kv_heads * seq_len * head_dim
-        n_vectors_per_tensor = n_layers * n_kv_heads * seq_len
-
         original_bytes = 2 * n_elements_per_tensor * dtype_bytes
 
-        if bit_packed:
-            key_bytes = (n_elements_per_tensor * kb + 7) // 8 + n_vectors_per_tensor * 4
-            val_bytes = (n_elements_per_tensor * vb + 7) // 8 + n_vectors_per_tensor * 4
-        else:
-            key_bytes = n_elements_per_tensor + n_vectors_per_tensor * 4
-            val_bytes = n_elements_per_tensor + n_vectors_per_tensor * 4
+        hot = min(max(int(hot_tokens), 0), seq_len)
+        cold = seq_len - hot
+        n_elements = n_layers * n_kv_heads * cold * head_dim
+        n_vectors = n_layers * n_kv_heads * cold
 
-        compressed_bytes = key_bytes + val_bytes
+        def codes(b: int) -> int:
+            return (n_elements * b + 7) // 8 if bit_packed else n_elements
+
+        val_bytes = codes(vb) + n_vectors * 4
+        if key_block_tokens is None:
+            key_bytes = codes(kb) + n_vectors * 4
+        else:
+            block = max(int(key_block_tokens), 1)
+            n_blocks = -(-cold // block)
+            n_channels = n_layers * n_kv_heads * head_dim
+            key_bytes = codes(kb) + n_channels * n_blocks * int(key_meta_bytes)
+            if key_outlier_frac > 0 and cold:
+                per_block = max(1, round(min(block, cold) * key_outlier_frac))
+                key_bytes += n_channels * n_blocks * per_block * 6
+        # K and V, in the model's dtype
+        hot_bytes = 2 * n_layers * n_kv_heads * hot * head_dim * dtype_bytes
+
+        compressed_bytes = key_bytes + val_bytes + hot_bytes
         original_gb = original_bytes / (1024**3)
         compressed_gb = compressed_bytes / (1024**3)
 
@@ -815,6 +847,8 @@ class TurboQuantKV:
             "compressed_gb": round(compressed_gb, 3),
             "ratio": round(original_gb / max(compressed_gb, 1e-9), 2),
             "saved_gb": round(original_gb - compressed_gb, 3),
+            "original_bytes": int(original_bytes),
+            "compressed_bytes": int(compressed_bytes),
         }
 
 
