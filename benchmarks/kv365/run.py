@@ -21,9 +21,12 @@ The shipped cache decodes every spilled block on the host at every update.
 For 200 long prompts that takes days, so with ``MEMO=1`` (the default) a
 layer keeps each block's decoded tensors after their first decode. Decoding
 is a pure function of the stored block, so attention sees the same inputs.
-``--check-memo`` checks that: the logits of the prefill and of 8 greedy steps
-must be bit for bit the same with and without the memo (check MC1 of
-``REGISTRATION.md``).
+``--check-memo`` checks that (check MC1 of ``REGISTRATION.md``, as amended on
+2026-12-22): at every call of the prefill and of 8 greedy steps, the keys and
+values the memo returns must be bit for bit those the shipped ``_full``
+returns for the same cache. It also reports, ungated, how far the logits move
+between a run with the memo off and one with it on, and between two runs with
+it on.
 
 Environment: ``ARM`` (fp16 | recipe | shipped), ``MODEL``, ``MODEL_KEY``,
 ``MAXLEN``, ``TAG``, ``OUTROOT``, ``LBROOT``, ``DATADIR``; see
@@ -155,10 +158,39 @@ if ARM == "shipped":
     h.AutoModelForCausalLM = _Auto
 
 
+def _greedy(model, ids, steps: int):
+    """Prefill + ``steps`` greedy steps on a fresh shipped cache: logits, tokens, cache."""
+    cache = TurboQuantCache(config=model.config)
+    logits, tokens, x = [], [], ids
+    with torch.no_grad():
+        for _ in range(steps + 1):
+            out = model(input_ids=x, past_key_values=cache, use_cache=True)
+            last = out.logits[:, -1, :].float().cpu()
+            logits.append(last)
+            x = last.argmax(-1, keepdim=True).cuda()
+            tokens.append(int(x))
+    return logits, tokens, cache
+
+
+def _max_diff(a: list, b: list) -> float:
+    return max(float((x - y).abs().max()) for x, y in zip(a, b))
+
+
 def check_memo(n_questions: int = 3, steps: int = 8) -> bool:
-    """MC1: logits with and without the memo are equal bit for bit."""
+    """MC1 (amended 2026-12-22): the memo returns the shipped ``_full``'s K/V bit for bit."""
     if ARM != "shipped":
         raise SystemExit("--check-memo needs ARM=shipped")
+    calls = {"n": 0, "different": 0}
+
+    def both(self):
+        _MEMO_ON[0] = True
+        km, vm = _memo_full(self)
+        ko, vo = _ORIG_FULL(self)
+        calls["n"] += 1
+        if not (torch.equal(km, ko) and torch.equal(vm, vo)):
+            calls["different"] += 1
+        return km, vm
+
     model = (
         _orig_from_pretrained(
             h.MODEL,
@@ -183,24 +215,28 @@ def check_memo(n_questions: int = 3, steps: int = 8) -> bool:
             )
         prompt = h.build_chat(tok, prompt)
         ids = tok(prompt, return_tensors="pt").input_ids.cuda()
-        runs = []
-        for memo_on in (False, True):
-            _MEMO_ON[0] = memo_on
-            cache = TurboQuantCache(config=model.config)
-            logits, nxt, x = [], None, ids
-            with torch.no_grad():
-                for _ in range(steps + 1):
-                    out = model(input_ids=x, past_key_values=cache, use_cache=True)
-                    last = out.logits[:, -1, :].float().cpu()
-                    logits.append(last)
-                    nxt = last.argmax(-1, keepdim=True).cuda()
-                    x = nxt
-            runs.append(logits)
-        same = all(torch.equal(a, b) for a, b in zip(*runs))
+        # Gated: the memo's K/V against the shipped _full's, at every call of one run.
+        calls.update(n=0, different=0)
+        hf_cache.TurboQuantLayer._full = both
+        try:
+            both_logits, both_tokens, cache = _greedy(model, ids, steps)
+        finally:
+            hf_cache.TurboQuantLayer._full = _memo_full
         cold = sum(cache.layers[0]._cold_lengths)
+        same = calls["n"] > 0 and calls["different"] == 0
+        # Reported, not gated: how far the logits move between runs.
+        _MEMO_ON[0] = False
+        off_logits, off_tokens, _ = _greedy(model, ids, steps)
+        _MEMO_ON[0] = True
+        on_logits, on_tokens, _ = _greedy(model, ids, steps)
         print(
-            f"[MC1] q{qi} prompt {ids.shape[1]} tokens, {cold} spilled: "
-            f"{'EQUAL' if same else 'DIFFERENT'} over {steps + 1} steps",
+            f"[MC1] q{qi} prompt {ids.shape[1]} tokens, {cold} spilled: K/V "
+            f"{'EQUAL' if same else 'DIFFERENT'} at {calls['n'] - calls['different']} "
+            f"of {calls['n']} calls; logits max|diff| memo off vs on "
+            f"{_max_diff(off_logits, on_logits):.3g}, on vs on "
+            f"{_max_diff(both_logits, on_logits):.3g}; tokens "
+            f"{'same' if off_tokens == on_tokens == both_tokens else 'differ'} "
+            f"over {steps + 1} steps",
             flush=True,
         )
         ok &= same and cold > 0

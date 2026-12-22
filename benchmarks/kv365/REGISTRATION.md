@@ -41,9 +41,13 @@ near fp16?
 
 ## Checks (all must pass, or the run is invalid)
 
-- **MC1.** Before the graded runs, on each model, with and without the memo, the logits
-  of the prefill and of 8 greedy steps must be bit-for-bit equal on 3 questions that
-  spill.
+- **MC1** (amended on 2026-12-22, before any graded run; see [Amendments](#amendments)).
+  Before the graded runs, on each model, the memo must hand attention exactly what the
+  shipped cache hands it. In one run with the memo on, on 3 questions that spill, at
+  every call of the prefill and of 8 greedy steps, the keys and values it returns must be
+  bit-for-bit equal to those the shipped `_full` returns for the same cache. The logits
+  differences between a run with the memo off and one with it on, and between two runs
+  with it on, are reported and not gated.
 - **MC2.** The `recipe` arm on Qwen2.5-7B reproduces the July run of the same harness
   (`~/item4c/out_zp_nf4a`, 42.35). The paired difference must be within 2 standard errors
   of 0, or exactly 0 if every prediction is identical.
@@ -90,3 +94,28 @@ gets its own answer, and with 200 questions it may well be *not determined*.
 
 Nothing is tuned on graded outputs. Development runs, which check the harness, its speed
 and MC1, use Qwen2.5-1.5B-Instruct and are not part of the result.
+
+## Amendments
+
+**2026-12-22, MC1, before any graded run.** As first registered, MC1 read: "with and
+without the memo, the logits of the prefill and of 8 greedy steps must be bit-for-bit
+equal on 3 questions that spill". On Qwen2.5-7B-Instruct it held on questions 0 and 1
+and failed on question 2. The graded runner stopped there, as registered, so no graded
+output exists. Three diagnostic runs on question 2 found the following. None of them is
+part of the result.
+
+- Within one run, the keys and values the memo returned were bit-for-bit equal to those
+  of the shipped `_full` at all 252 calls (28 layers, 9 steps).
+- With the memo off, every stored block decoded to the same bits at every step. Twenty
+  repeated decodes of one block were identical.
+- Three runs with the memo on differed from each other by up to 0.14 in a logit, with
+  the same 9 tokens. This also held when the host waited for the GPU after every call
+  to the cache.
+- Runs with the memo off were bit-for-bit reproducible every time. A plausible reason,
+  not shown, is that decoding on the host at every step serializes the GPU work.
+
+The logits check therefore measured whether the GPU repeats itself at full speed, not
+whether the memo changes what attention sees. MC1 now checks that directly. Every arm
+runs at full GPU speed, so the same run-to-run variation is part of each arm's
+per-question scores and of their standard errors. The bars, the arms and the other
+checks are unchanged.
