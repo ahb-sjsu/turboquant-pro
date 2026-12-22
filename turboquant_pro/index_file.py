@@ -59,15 +59,25 @@ class IndexCorruptionError(ValueError):
     """A TQIX file failed magic, structural, or CRC validation."""
 
 
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict:
+    out: dict = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"meta repeats the key {k!r}")
+        out[k] = v
+    return out
+
+
 def load_meta(blob: bytes) -> dict:
     """A container's ``meta`` section as a dict, or :class:`IndexCorruptionError`.
 
     A CRC only proves the bytes are what was written; a hostile writer can
     still make them bad UTF-8, bad JSON, JSON nested deep enough to exhaust
-    the parser's recursion, or something other than an object (issue #367).
+    the parser's recursion, or something other than an object (issue #367),
+    or repeat a key, which readers would resolve differently (issue #368).
     """
     try:
-        meta = json.loads(blob.decode("utf-8"))
+        meta = json.loads(blob.decode("utf-8"), object_pairs_hook=_unique_keys)
     except (UnicodeDecodeError, ValueError, RecursionError) as e:
         raise IndexCorruptionError(f"meta section is not valid JSON: {e}") from None
     if not isinstance(meta, dict):

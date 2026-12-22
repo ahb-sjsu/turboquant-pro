@@ -819,6 +819,10 @@ def parse_record(buf: bytes, offset: int = 0) -> tuple[TQERecord, int]:
     end = offset + hsize + codelen
     if len(buf) < end:
         raise ValueError("truncated TQE record (codes shorter than codelen)")
+    if not math.isfinite(norm):
+        raise ValueError(f"TQE record norm is {norm}, not finite (corrupt record)")
+    codes_end = offset + hsize + need
+    _check_trailers(buf[codes_end:end])
     rec = TQERecord(
         version=version,
         bits=bits,
@@ -826,10 +830,31 @@ def parse_record(buf: bytes, offset: int = 0) -> tuple[TQERecord, int]:
         seed=seed,
         norm=norm,
         rotation=rotation,
-        codes=buf[offset + hsize : end],
+        codes=buf[offset + hsize : codes_end],
         codebook=codebook,
     )
     return rec, end
+
+
+# A trailer: id u8, payload_len u32 LE, payload, 8 digest bytes. Trailers fill
+# the code block after the codes; a reader skips them but the area must be
+# whole trailers (FORMAT_SPEC, "Trailers").
+_TRAILER_OVERHEAD = 1 + 4 + 8
+
+
+def _check_trailers(area: bytes) -> None:
+    off = 0
+    while off < len(area):
+        rest = len(area) - off
+        if rest < _TRAILER_OVERHEAD:
+            raise ValueError(f"malformed trailer area: {rest} stray bytes at {off}")
+        (plen,) = struct.unpack_from("<I", area, off + 1)
+        if _TRAILER_OVERHEAD + plen > rest:
+            raise ValueError(
+                f"malformed trailer area: trailer at {off} declares {plen} payload "
+                "bytes; too few remain"
+            )
+        off += _TRAILER_OVERHEAD + plen
 
 
 def read_records(buf: bytes) -> list[TQERecord]:

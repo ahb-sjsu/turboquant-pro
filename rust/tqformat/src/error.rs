@@ -41,6 +41,12 @@ pub enum Error {
     SectionOverlap { section: String, other: String },
     /// Decoding a batch would derive rotations costing more than the limit.
     RotationBudget { rotations: usize, cost: f64, limit: f64 },
+    /// The bytes after a record's codes are not whole trailers.
+    BadTrailer(String),
+    /// A TQE1 header field holds NaN or an infinity.
+    NonFiniteNorm(f32),
+    /// A JSON object repeats a key.
+    DuplicateKey(String),
 }
 
 impl fmt::Display for Error {
@@ -83,6 +89,9 @@ impl fmt::Display for Error {
                 "decoding needs {rotations} distinct rotations costing {cost:.0} units (one unit = a 1024-dim QR), \
                  over the limit of {limit:.0}"
             ),
+            Error::BadTrailer(m) => write!(f, "malformed trailer area: {m}"),
+            Error::NonFiniteNorm(n) => write!(f, "record norm is {n}, not finite"),
+            Error::DuplicateKey(k) => write!(f, "meta repeats the key {k:?}"),
         }
     }
 }

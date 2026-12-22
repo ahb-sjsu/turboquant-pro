@@ -98,6 +98,26 @@ than truncating it (a truncated seed would decode against a different rotation).
 records of any version; `record_size()` reads each record's `version` byte to
 advance the cursor correctly.
 
+`norm` MUST be finite: writers refuse NaN and the infinities, and readers treat a
+record holding one as corrupt (TQE1 RFC §3).
+
+### Trailers
+
+`codelen` may exceed what the codes need. The bytes after the codes, up to
+`codelen`, are **trailers**, back to back, each
+
+| bytes | field | type |
+|---|---|---|
+| 1 | `id` | uint8 (registry in TQE1 RFC §9a; `0x10` = `hubness-scalar/1`) |
+| 4 | `payload_len` | uint32 |
+| `payload_len` | `payload` | bytes |
+| 8 | `digest` | first 8 bytes of SHA-256(`id` ‖ `payload`) |
+
+and they MUST fill that space exactly. A reader decodes the codes from the first
+`packed_nbytes(dim, bits)` bytes, skips trailers whose `id` it does not interpret, and
+MUST reject a record whose trailer space is not whole trailers. Checking a digest is the
+job of whoever interprets that trailer. Trailers are outside the content hash (RFC §3).
+
 ## Codebooks
 The codebook is normative: the values below, not a recomputation of them. v1 and
 v2 records always use `legacy`; v3 records name theirs.
@@ -238,6 +258,8 @@ representative `dim`:
 - a record with `dim = 0`, or whose `codelen` is shorter than its `dim` indices
   need, raises an error before anything is decoded (a reader must not derive a
   rotation for a record it will reject);
+- a record with a non-finite `norm`, or whose trailer space is not whole trailers,
+  raises an error; a record with whole trailers decodes as if they were absent;
 - decoding matches the reference decoder (the golden corpus's `expected.npz`):
   - `hadamard`, and `qr` with `dim > 4096`: bit-identical float32 values;
   - `qr` with `dim ≤ 4096`: every coordinate within `4 · 2^-23 · norm` of the

@@ -30,6 +30,7 @@ reconstruction cosine — see ``docs/KV_KEYS_FINDING.md``.
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -74,14 +75,29 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+#: Array element types a TQIX file may declare: little-endian or byte-order
+#: free, exactly what the Rust reader accepts (FORMAT_SPEC, issue #368).
+_TQIX_DTYPES = frozenset(
+    {"|b1", "|u1", "|i1", "<u2", "<i2", "<u4", "<i4", "<u8", "<i8", "<f2", "<f4", "<f8"}
+)
+
+
 def _arr_bytes(a: np.ndarray) -> tuple[bytes, dict]:
     a = np.ascontiguousarray(a)
+    if a.dtype.byteorder == ">" or (
+        a.dtype.byteorder == "=" and sys.byteorder == "big"
+    ):
+        a = a.astype(a.dtype.newbyteorder("<"))  # arrays are little-endian on disk
+    if a.dtype.str not in _TQIX_DTYPES:
+        raise ValueError(f"TQIX cannot store dtype {a.dtype.str}")
     return a.tobytes(), {"dtype": a.dtype.str, "shape": list(a.shape)}
 
 
 def _spec_nbytes(name: str, spec: dict) -> tuple[np.dtype, tuple[int, ...], int]:
     """The dtype, shape and byte length a section's ``meta`` entry declares."""
     try:
+        if spec["dtype"] not in _TQIX_DTYPES:
+            raise ValueError(f"dtype {spec['dtype']!r} is not a TQIX dtype")
         dt = np.dtype(spec["dtype"])
         shape = tuple(int(x) for x in spec["shape"])
     except (KeyError, TypeError, ValueError) as e:

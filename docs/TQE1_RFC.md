@@ -64,8 +64,9 @@ is separate), and MUST NOT treat identity match as proof of integrity.
 
 ## 5. Extension behavior (ratified for 1.0)
 
-- Unknown **optional field/trailer**: skip (length-delimited, per
-  FORMAT_SPEC's trailer rule).
+- Unknown **optional field/trailer**: skip (length-delimited; the syntax is
+  FORMAT_SPEC's **Trailers**, and a record whose trailer space is not whole
+  trailers is rejected).
 - Unknown **mandatory feature bit**: reject the record.
 - Unknown **record profile**: enumerate (size, profile id) but do not decode.
 - Unknown **codec**: reject that record — not the file.
@@ -107,10 +108,12 @@ it cannot match — enumerate, don't decode.
   (the §2 embedding profile as frozen by the golden corpus).
 - Deprecated codecs remain readable for a documented minimum of one major
   release after deprecation.
-- `tqp format migrate` upgrades older experimental records.
+- `tqp format migrate` will upgrade older experimental records. **It is not
+  implemented yet** (issue #368); until it ships, legacy files stay readable
+  through the loaders that wrote them, and no legacy container is retired.
 - Pre-freeze files (anything written before the 1.0 spec freeze other than
-  the golden-corpus-covered core) are **legacy**: readable via migrate, not
-  part of the permanent contract. **Explicitly enumerated as legacy today:**
+  the golden-corpus-covered core) are **legacy**: to be readable via migrate,
+  not part of the permanent contract. **Explicitly enumerated as legacy today:**
   the beta npz-directory KV store container (`tqp-kv-store-state/2`,
   `TurboQuantBlockStore.save_to_dir`) — declared pre-freeze so it cannot
   ossify into an accidental permanent contract; it is replaced by the

@@ -272,6 +272,8 @@ impl Parser<'_> {
     fn object(&mut self) -> Result<Json> {
         self.i += 1;
         let mut out = Vec::new();
+        // A repeated key is an error, not first-wins or last-wins: readers would disagree (FORMAT_SPEC, TQIX meta).
+        let mut seen = std::collections::HashSet::new();
         self.ws();
         if self.eat("}") {
             return Ok(Json::Object(out));
@@ -288,6 +290,9 @@ impl Parser<'_> {
             }
             self.ws();
             let v = self.value()?;
+            if !seen.insert(k.clone()) {
+                return Err(Error::DuplicateKey(k));
+            }
             out.push((k, v));
             self.ws();
             if self.eat("}") {
@@ -303,6 +308,14 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::Json;
+
+    #[test]
+    fn a_repeated_key_is_an_error() {
+        let e = Json::parse(r#"{"ids_arange_start": 500000, "a": {"x": 1}, "ids_arange_start": 0}"#).unwrap_err();
+        assert_eq!(e, crate::error::Error::DuplicateKey("ids_arange_start".into()));
+        assert!(Json::parse(r#"{"a": {"x": 1, "x": 2}}"#).is_err());
+        assert!(Json::parse(r#"[{"x": 1}, {"x": 2}]"#).is_ok());
+    }
 
     #[test]
     fn deep_nesting_is_an_error_not_a_stack_overflow() {

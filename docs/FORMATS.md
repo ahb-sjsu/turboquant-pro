@@ -173,6 +173,19 @@ header (12 bytes)                         directory: n_sections × 56 bytes
   `PackedCodes` view unpacks only the rows a probe actually gathers — so packing
   also halves code I/O on the storage-bound path — while a RAM open unpacks once.
 
+### TQIX `meta` and arrays: what every reader agrees on
+
+These hold for the Python and Rust readers alike (issue #368):
+
+- `meta` is UTF-8 JSON whose top level is an object. No object in it may repeat a
+  key; readers reject the file rather than pick the first or the last value.
+- Array sections are raw C-order bytes, **little-endian**. A `dtype` in
+  `meta.arrays` is one of `|b1 |u1 |i1 <u2 <i2 <u4 <i4 <u8 <i8 <f2 <f4 <f8`; anything
+  else (a big-endian `>f4`, an object dtype) is corruption. Writers convert to
+  little-endian before writing.
+- `meta.n_rows` equals the codes section's first dimension, and each array's declared
+  shape fills its section exactly.
+
 ## 3. Plugin container — a contract, not a byte layout
 
 A quantizer plugin's `compress(x)` returns an **opaque container** of its own

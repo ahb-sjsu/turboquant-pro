@@ -57,6 +57,7 @@ readers must reject an unknown ``version`` and may ignore trailing bytes after
 
 from __future__ import annotations
 
+import math
 import operator
 import struct
 
@@ -101,6 +102,50 @@ def _header_size(version: int) -> int:
 
 
 _VALID_BITS = (2, 3, 4)
+_F32_MAX = 3.4028234663852886e38
+
+#: A trailer: ``id u8, payload_len u32 LE, payload, first 8 bytes of
+#: SHA-256(id || payload)``. Trailers fill a record's code block after the codes
+#: (FORMAT_SPEC, "Trailers"); ``strata_remedies.pack_hubness_trailer`` writes one.
+_TRAILER_HEAD = struct.Struct("<BI")
+TRAILER_OVERHEAD = _TRAILER_HEAD.size + 8
+
+
+def parse_trailers(area: bytes) -> list[tuple[int, bytes]]:
+    """Split a record's trailer area into ``(id, payload)`` pairs.
+
+    The area must be whole trailers back to back; stray or overrunning bytes
+    raise ``ValueError``. Digests are checked by whoever interprets a trailer;
+    a reader that does not know an id skips it.
+    """
+    out = []
+    off = 0
+    area = bytes(area)
+    while off < len(area):
+        rest = len(area) - off
+        if rest < TRAILER_OVERHEAD:
+            raise ValueError(f"malformed trailer area: {rest} stray bytes at {off}")
+        tid, plen = _TRAILER_HEAD.unpack_from(area, off)
+        if TRAILER_OVERHEAD + plen > rest:
+            raise ValueError(
+                f"malformed trailer area: trailer at {off} declares {plen} payload "
+                "bytes; too few remain"
+            )
+        start = off + _TRAILER_HEAD.size
+        out.append((tid, area[start : start + plen]))
+        off += TRAILER_OVERHEAD + plen
+    return out
+
+
+def read_trailers(buf: bytes) -> list[tuple[int, bytes]]:
+    """The ``(id, payload)`` trailers of the TQE record at the start of ``buf``
+    (``unpack`` checks them and drops them)."""
+    ce, _ = unpack(buf)
+    hsize = _header_size(buf[4])
+    start = hsize + packed_nbytes(ce.dim, ce.bits)
+    return parse_trailers(buf[start : record_size(buf)])
+
+
 _MAX_SEED = 0xFFFFFFFF  # the header's seed field is a uint32
 
 
@@ -120,7 +165,11 @@ def _record_seed(seed: object) -> int:
     return s
 
 
-def pack(ce: CompressedEmbedding, seed: int | None = None) -> bytes:
+def pack(
+    ce: CompressedEmbedding,
+    seed: int | None = None,
+    trailers: tuple[bytes, ...] | list[bytes] = (),
+) -> bytes:
     """Serialize a :class:`CompressedEmbedding` to a self-describing TQE record.
 
     The decode seed is taken from ``ce.seed`` by default so the stored seed can
@@ -132,11 +181,30 @@ def pack(ce: CompressedEmbedding, seed: int | None = None) -> bytes:
     to prior releases), the 21-byte v2 header (with a rotation byte) for another
     rotation, and the 22-byte v3 header (rotation + codebook bytes) whenever the
     codebook is not ``"legacy"``.
+
+    ``trailers`` are whole trailers (each as ``strata_remedies``
+    writes one), appended after the codes inside the record's ``codelen``.
+    The norm must be finite and the codes exactly ``packed_nbytes(dim, bits)``
+    bytes: anything else would be a record readers must reject (issue #368).
     """
     seed = _record_seed(getattr(ce, "seed", 42) if seed is None else seed)
     if int(ce.bits) not in _VALID_BITS:
         raise ValueError(f"unsupported bits {ce.bits!r}; expected one of {_VALID_BITS}")
     codes = bytes(ce.packed_bytes)
+    if not 1 <= int(ce.dim) <= 0xFFFF:
+        raise ValueError(f"dim must be 1 to 65535, got {ce.dim}")
+    need = packed_nbytes(int(ce.dim), int(ce.bits))
+    if len(codes) != need:
+        raise ValueError(
+            f"codes are {len(codes)} bytes; dim={ce.dim} at {ce.bits} bits packs "
+            f"to {need}"
+        )
+    if not math.isfinite(float(ce.norm)) or abs(float(ce.norm)) > _F32_MAX:
+        raise ValueError(f"norm must be a finite float32, got {ce.norm!r}")
+    for t in trailers:
+        if len(parse_trailers(t)) != 1:
+            raise ValueError("each trailer must be exactly one whole trailer")
+    codes += b"".join(bytes(t) for t in trailers)
     rotation = getattr(ce, "rotation", "qr")
     if rotation not in _ROTATION_CODE:
         raise ValueError(f"unknown rotation {rotation!r}")
@@ -251,8 +319,11 @@ def unpack(buf: bytes) -> tuple[CompressedEmbedding, int]:
     end = hsize + codelen
     if len(buf) < end:
         raise ValueError("truncated TQE record (codes shorter than codelen)")
+    if not math.isfinite(norm):
+        raise ValueError(f"TQE record norm is {norm}, not finite (corrupt record)")
+    parse_trailers(buf[hsize + need : end])  # whole trailers, or corrupt
     ce = CompressedEmbedding(
-        packed_bytes=buf[hsize:end],
+        packed_bytes=bytes(buf[hsize : hsize + need]),
         norm=norm,
         dim=dim,
         bits=bits,

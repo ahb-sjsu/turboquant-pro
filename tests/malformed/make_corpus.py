@@ -121,6 +121,18 @@ def build(out_dir: str) -> dict:
         "parse",
         "a 4096-dim record with no codes: refused before any rotation is derived",
     )
+    nan = bytearray(good)
+    nan[12:16] = struct.pack("<f", float("nan"))
+    add("tqe_nan_norm.tqe", bytes(nan), "tqe", "parse", "norm is NaN (#368)")
+    stray = bytearray(good)
+    stray[18:22] = struct.pack("<I", len(good) - 22 + 5)  # codelen covers 5 more
+    add(
+        "tqe_stray_trailer_bytes.tqe",
+        bytes(stray) + bytes(5),
+        "tqe",
+        "parse",
+        "5 bytes after the codes that are not a whole trailer (#368)",
+    )
     add(
         "tqe_many_seeds_d4096.tqe",
         b"".join(_tqe(4096, seed=s) for s in range(10)),
@@ -198,6 +210,24 @@ def build(out_dir: str) -> dict:
         "tqix",
         "parse",
         "a declared shape whose byte size overflows 64 bits",
+    )
+    meta = dict(secs)["meta"]
+    dup = b'{"n_rows": 0, ' + meta[1:]
+    add(
+        "tqix_meta_duplicate_key.tqix",
+        _with_meta(secs, dup),
+        "tqix",
+        "parse",
+        "meta repeats n_rows: first-wins and last-wins readers disagree (#368)",
+    )
+    m = json.loads(meta)
+    name = next(n for n, a in m["arrays"].items() if a["dtype"] == "<f4")
+    add(
+        "tqix_big_endian_dtype.tqix",
+        _meta_edit(secs, arrays={name: {**m["arrays"][name], "dtype": ">f4"}}),
+        "tqix",
+        "parse",
+        "a big-endian array dtype (#368)",
     )
     add(
         "tqix_n_rows_lie.tqix",

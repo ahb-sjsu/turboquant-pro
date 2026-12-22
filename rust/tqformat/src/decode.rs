@@ -96,7 +96,18 @@ mod tests {
     use crate::codebook::Codebook;
 
     fn rec(dim: u16, seed: u32, rotation: Rotation) -> Record<'static> {
-        Record { version: 3, bits: 3, dim, seed, norm: 1.0, rotation, codebook: Codebook::Legacy, codes: &[], size: 0 }
+        Record {
+            version: 3,
+            bits: 3,
+            dim,
+            seed,
+            norm: 1.0,
+            rotation,
+            codebook: Codebook::Legacy,
+            codes: &[],
+            trailers: &[],
+            size: 0,
+        }
     }
 
     #[test]
