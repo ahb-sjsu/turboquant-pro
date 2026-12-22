@@ -39,7 +39,9 @@ Usage::
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+from . import rope_geometry as _rg
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +74,7 @@ _MODEL_REGISTRY: dict[str, dict] = {
         num_hidden_layers=46,
         rope_theta=10000.0,
         max_position_embeddings=8192,
+        sliding_window=4096,  # alternate layers are local
     ),
     "gemma-2-9b": dict(
         head_dim=256,
@@ -80,6 +83,7 @@ _MODEL_REGISTRY: dict[str, dict] = {
         num_hidden_layers=42,
         rope_theta=10000.0,
         max_position_embeddings=8192,
+        sliding_window=4096,
     ),
     "gemma-4-27b-a4b": dict(
         head_dim=256,
@@ -112,6 +116,40 @@ _MODEL_REGISTRY: dict[str, dict] = {
         num_hidden_layers=32,
         rope_theta=10000.0,
         max_position_embeddings=32768,
+        sliding_window=4096,  # v0.1
+    ),
+    # Added 2026-12-21 from the published config.json files (issue #359).
+    "llama-3.1-8b": dict(
+        head_dim=128,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        num_hidden_layers=32,
+        rope_theta=500000.0,
+        max_position_embeddings=131072,
+        rope_scaling=dict(
+            rope_type="llama3",
+            factor=8.0,
+            low_freq_factor=1.0,
+            high_freq_factor=4.0,
+            original_max_position_embeddings=8192,
+        ),
+    ),
+    "qwen3-8b": dict(
+        head_dim=128,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        num_hidden_layers=36,
+        rope_theta=1000000.0,
+        max_position_embeddings=40960,
+    ),
+    "phi-2": dict(
+        hidden_size=2560,
+        num_attention_heads=32,
+        num_key_value_heads=32,
+        num_hidden_layers=32,
+        rope_theta=10000.0,
+        max_position_embeddings=2048,
+        partial_rotary_factor=0.4,  # 32 of each head's 80 channels rotate
     ),
 }
 
@@ -128,6 +166,10 @@ _MODEL_ALIASES: dict[str, str] = {
     "qwen/qwen2.5-72b": "qwen2.5-72b",
     "mistralai/mistral-7b-v0.1": "mistral-7b",
     "mistralai/mistral-7b": "mistral-7b",
+    "meta-llama/llama-3.1-8b": "llama-3.1-8b",
+    "meta-llama/meta-llama-3.1-8b": "llama-3.1-8b",
+    "qwen/qwen3-8b": "qwen3-8b",
+    "microsoft/phi-2": "phi-2",
 }
 
 
@@ -197,6 +239,13 @@ class AutoConfig:
         model_name: Model name (if resolved from registry/HF).
         key_zero_point: asym-NF4 key zero-point mode ("auto" | "calibrated" |
             "sparse" | "bias"); "auto" resolves per family at build time.
+        rotary_dim: key channels that rotate (``None`` = all; Phi-2 rotates 40%).
+        rope_layout: ``"half"`` (Hugging Face / vLLM for Llama, Qwen, Mistral,
+            Gemma) or ``"interleaved"`` (GPT-J).
+        rope_scaling: the config's RoPE scaling (``rope_type`` and its
+            parameters), or ``None``.
+        layer_problems: layers that are not plain full attention (sliding,
+            hybrid, chunked), which the caches built here do not handle.
     """
 
     head_dim: int = 128
@@ -214,6 +263,30 @@ class AutoConfig:
     # 43.36 qasper vs 42.35 calibrated on Qwen2.5-7B; zero calibration data,
     # zero stored zero-point metadata), and to "calibrated" otherwise.
     key_zero_point: str = "auto"
+    rotary_dim: int | None = None
+    rope_layout: str = _rg.HALF
+    rope_scaling: dict | None = None
+    layer_problems: tuple = field(default_factory=tuple)
+
+    @property
+    def rope_geometry(self) -> _rg.RotaryGeometry:
+        """The keys' rotary geometry: pair layout, rotary dimension, and the
+        frequencies after any RoPE scaling the config describes."""
+        geom = _rg.RotaryGeometry(
+            float(self.rope_theta),
+            None if self.rotary_dim in (None, self.head_dim) else self.rotary_dim,
+            self.rope_layout,
+        )
+        if self.rope_scaling:
+            cfg = {
+                "head_dim": self.head_dim,
+                "rope_theta": self.rope_theta,
+                "rope_scaling": self.rope_scaling,
+                "rotary_dim": geom.rotary(self.head_dim),
+                "rope_interleave": self.rope_layout == _rg.INTERLEAVED,
+            }
+            geom = _rg.RotaryGeometry.from_config(cfg, self.head_dim)[0]
+        return geom
 
     # ------------------------------------------------------------------ #
     # Factory methods                                                     #
@@ -230,7 +303,14 @@ class AutoConfig:
 
         Accepts HuggingFace-style config keys (``num_key_value_heads``,
         ``num_hidden_layers``, ``rope_theta``, etc.) and maps them to
-        TurboQuant parameters.
+        TurboQuant parameters. Multimodal configs are read from their
+        ``text_config``; transformers 5's ``rope_parameters`` is read as well
+        as ``rope_theta`` / ``rope_scaling``; missing fields are logged, not
+        silently defaulted. Shapes the caches cannot hold (multi-head latent
+        attention, key and value head sizes that differ) raise
+        :class:`~turboquant_pro.rope_geometry.UnsupportedArchitecture`;
+        sliding-window and hybrid layers are recorded in ``layer_problems``
+        and logged.
 
         Args:
             config: Model configuration dictionary.
@@ -244,20 +324,51 @@ class AutoConfig:
             )
         preset = _TARGETS[target]
 
-        # Extract model parameters, handling various naming conventions
-        head_dim = config.get("head_dim")
-        if head_dim is None:
-            hidden = config.get("hidden_size", 4096)
-            n_heads = config.get("num_attention_heads", 32)
-            head_dim = hidden // n_heads
+        model_type = _rg.as_dict(config).get("model_type", "")
+        config = _rg.text_config(config)
+        problems = _rg.shape_problems(config)
+        if problems:
+            raise _rg.UnsupportedArchitecture(
+                "AutoConfig cannot describe this model's KV cache: "
+                + "; ".join(problems)
+            )
+        defaulted = []
 
-        n_kv_heads = config.get(
-            "num_key_value_heads",
-            config.get("num_attention_heads", 32),
-        )
-        n_layers = config.get("num_hidden_layers", 32)
-        rope_theta = config.get("rope_theta", 10000.0)
-        max_seq_len = config.get("max_position_embeddings", 8192)
+        def get(key, default):
+            value = config.get(key)
+            if value is None:
+                defaulted.append(f"{key}={default}")
+                return default
+            return value
+
+        # Extract model parameters, handling various naming conventions
+        head_dim = _rg.head_dims(config)[0]
+        if head_dim is None:
+            head_dim = 128
+            defaulted.append("head_dim=128")
+        n_kv_heads = config.get("num_key_value_heads") or get("num_attention_heads", 32)
+        n_layers = get("num_hidden_layers", 32)
+        rope = _rg.rope_parameters(config)
+        rope_theta = rope.get("rope_theta")
+        if rope_theta is None:
+            rope_theta = 10000.0
+            defaulted.append("rope_theta=10000.0")
+        max_seq_len = get("max_position_embeddings", 8192)
+        scaling = {k: v for k, v in rope.items() if k not in ("rope_theta", "type")}
+        rope_scaling = scaling if scaling.get("rope_type") != "default" else None
+        r = _rg.rotary_dim(config, int(head_dim))
+        layer_problems = tuple(_rg.layer_problems(config))
+        if defaulted:
+            logger.warning(
+                "AutoConfig: the config does not give %s; using defaults",
+                ", ".join(defaulted),
+            )
+        if layer_problems:
+            logger.warning(
+                "AutoConfig: %s. The caches built here keep every token of every "
+                "layer as full attention; TurboQuantCache refuses this model",
+                "; ".join(layer_problems),
+            )
 
         # Apply target preset, then overrides
         kwargs = dict(
@@ -270,11 +381,23 @@ class AutoConfig:
             value_bits=preset["value_bits"],
             rope_aware=preset["rope_aware"],
             target=target,
-            model_name=config.get("model_type", ""),
+            model_name=config.get("model_type") or model_type,
+            rotary_dim=None if r == head_dim else r,
+            rope_layout=_rg.rope_layout(config),
+            rope_scaling=rope_scaling,
+            layer_problems=layer_problems,
         )
         kwargs.update(overrides)
 
         cfg = cls(**kwargs)
+        for note in _rg.RotaryGeometry.from_config(
+            {
+                "head_dim": cfg.head_dim,
+                "rope_theta": cfg.rope_theta,
+                "rope_scaling": cfg.rope_scaling,
+            }
+        )[1]:
+            logger.warning("AutoConfig: %s", note)
 
         logger.info(
             "AutoConfig: %s target=%s key=%d-bit value=%d-bit "
@@ -338,6 +461,8 @@ class AutoConfig:
             return cfg
         except ImportError:
             pass
+        except _rg.UnsupportedArchitecture:
+            raise
         except Exception as e:
             logger.warning(
                 "Failed to load HF config for '%s': %s",
@@ -483,6 +608,7 @@ class AutoConfig:
             key_zero_point=zp,
             key_rope_theta=self.rope_theta if zp != "calibrated" else None,
             key_k_bias=k_bias if zp == "bias" else None,
+            key_rope=self.rope_geometry if zp != "calibrated" else None,
         )
 
     def build_rope_quantizer(
@@ -511,6 +637,9 @@ class AutoConfig:
             max_seq_len=self.max_seq_len,
             use_gpu=use_gpu,
             seed=seed,
+            layout=self.rope_layout,
+            rotary_dim=self.rotary_dim,
+            inv_freq=self.rope_geometry.inv_freq,
         )
 
     def build_manager(
@@ -636,6 +765,10 @@ class AutoConfig:
             "value_bits": self.value_bits,
             "rope_aware": self.rope_aware,
             "rope_theta": self.rope_theta,
+            "rope_layout": self.rope_layout,
+            "rotary_dim": self.rotary_dim or self.head_dim,
+            "rope_scaling": self.rope_scaling,
+            "layer_problems": list(self.layer_problems),
             "estimated_kv_cache_gb": mem["compressed_gb"],
             "compression_ratio": mem["ratio"],
             "saved_gb": mem["saved_gb"],

@@ -19,7 +19,7 @@ can never claim more than CI proves.
 | PyTorch | optional extra; not in the engine lane yet | `[torch]` powers `tqp trace` paths tested in CI |
 | CUDA / ROCm | **none** (CPU CI only) | GPU paths (CuPy/Triton) are Experimental-tier |
 | GPU architectures | **none in CI** | hardware profiles exist (Volta→Blackwell) but are not CI-verified |
-| Model families | **none engine-verified** | the P1-M6 matrix (MHA/GQA/MQA/MLA/RoPE-scaling/sliding-window/TP/LoRA/spec-decode/multimodal/chunked-prefill) populates with the engine lane; unsupported combinations are detected and rejected, not assumed |
+| Model families | **none engine-verified** | the P1-M6 matrix (MHA/GQA/MQA/MLA/RoPE-scaling/sliding-window/TP/LoRA/spec-decode/multimodal/chunked-prefill) populates with the engine lane. Detected and refused today, by `TurboQuantCache(config=...)` and `enable_turboquant_cache`: MLA (`kv_lora_rank`), key/value head sizes that differ, sliding-window, hybrid (`layer_types`) and chunked layers; `AutoConfig` refuses the first two and records the rest in `layer_problems`. RoPE layout, partial rotary and `linear`/`llama3` scaling are read from the config (`turboquant_pro.rope_geometry`); other scaling types are logged as not modelled |
 | Attention layouts | (B,H,S,D) per-layer KV assumed | the store normalizes 3-D/5-D to it; layout version is an identity-profile field |
 | PostgreSQL | **none in CI** | Track A (compressed-storage bridge) is tested against psycopg2 mocks only; live-PG lane is a Track A 2.0 upgrade |
 | DuckDB | 1.5.x (local test suite; CI skip-if-absent) | promote to CI-installed before beta |

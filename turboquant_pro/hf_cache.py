@@ -206,6 +206,16 @@ class TurboQuantLayer(CacheLayerMixin):
     # ------------------------------------------------------------------ #
     def update(self, key_states, value_states, *args, **kwargs):
         """Append new K/V, spill over-capacity tokens, return the full K/V."""
+        if key_states.shape[:-1] != value_states.shape[:-1] or (
+            key_states.shape[-1] != value_states.shape[-1]
+        ):
+            from .rope_geometry import UnsupportedArchitecture
+
+            raise UnsupportedArchitecture(
+                f"TurboQuantCache needs keys and values of one shape; got keys "
+                f"{tuple(key_states.shape)} and values {tuple(value_states.shape)} "
+                "(multi-head latent attention, as in DeepSeek, is not supported)"
+            )
         if not self.is_initialized:
             self.lazy_initialization(key_states, value_states)
 
@@ -381,6 +391,12 @@ class TurboQuantCache(Cache):
         seed: rotation seed for the value quantizer (determinism).
         spill_block: tokens compressed together once they are past the hot window
             (default ``max(hot_window // 2, 64)``; see :class:`TurboQuantLayer`).
+        config: the model's config (an HF ``PretrainedConfig`` or a dict). When
+            given, models this cache cannot serve are refused here, by name:
+            multi-head latent attention, key and value head sizes that differ,
+            and sliding-window, hybrid or chunked layers (every layer here keeps
+            every token as full attention).
+            :func:`enable_turboquant_cache` passes ``model.config``.
     """
 
     def __init__(
@@ -391,12 +407,17 @@ class TurboQuantCache(Cache):
         outlier_frac: float = 0.02,
         seed: int = 0,
         spill_block: int | None = None,
+        config=None,
     ) -> None:
         if not _HAS_TRANSFORMERS:  # pragma: no cover - dependency guard
             raise ImportError(
                 "TurboQuantCache requires `transformers` (>= 4.56) and `torch`. "
                 "Install them to use the HuggingFace drop-in cache."
             )
+        if config is not None:
+            from .rope_geometry import require_kv_cache_support
+
+            require_kv_cache_support(config, "TurboQuantCache")
         self.hot_window = int(hot_window)
         self.key_bits = int(key_bits)
         self.value_bits = int(value_bits)
@@ -421,6 +442,8 @@ def enable_turboquant_cache(model, **kwargs):
 
     Wraps ``model.generate`` so that calls without an explicit ``past_key_values``
     transparently get a fresh ``TurboQuantCache(**kwargs)``. Returns the model.
+    A model the cache cannot serve (see ``TurboQuantCache``'s ``config``) is
+    refused here, before ``generate`` is touched.
 
     Example::
 
@@ -432,6 +455,12 @@ def enable_turboquant_cache(model, **kwargs):
         raise ImportError(
             "enable_turboquant_cache requires `transformers` and `torch`."
         )
+
+    config = getattr(model, "config", None)
+    if config is not None:
+        from .rope_geometry import require_kv_cache_support
+
+        require_kv_cache_support(config, "TurboQuantCache")
 
     if getattr(model, "_turboquant_generate_patched", False):
         model._turboquant_cache_kwargs = dict(kwargs)

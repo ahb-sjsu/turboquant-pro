@@ -855,6 +855,10 @@ class TurboQuantKVCache:
         use_gpu: Whether to use CuPy for compression.
         device_id: CUDA device ordinal.
         seed: Random seed for reproducibility.
+        key_zero_point, key_rope_theta, key_k_bias, key_rope: the key
+            quantizer's zero-point mode and the model's RoPE geometry, passed to
+            :class:`~turboquant_pro.per_channel_kv.PerChannelKV` as
+            ``zero_point``, ``rope_theta``, ``k_bias`` and ``rope``.
 
     For the **recommended calibration-free, architecture-robust** key recipe (asym-NF4
     + 2% dense-sparse outliers), use :meth:`robust` instead of the bare constructor --
@@ -910,6 +914,7 @@ class TurboQuantKVCache:
         key_zero_point: str = "calibrated",
         key_rope_theta: float | None = None,
         key_k_bias=None,
+        key_rope=None,
     ) -> None:
         self.head_dim = head_dim
         self.n_heads = n_heads
@@ -951,6 +956,7 @@ class TurboQuantKVCache:
                 zero_point=key_zero_point,
                 rope_theta=key_rope_theta,
                 k_bias=key_k_bias,
+                rope=key_rope,
             )
             if per_channel_keys
             else None

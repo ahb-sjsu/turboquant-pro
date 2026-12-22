@@ -193,6 +193,12 @@ class PerChannelKV:
                   Llama/Mistral). Required by ``"sparse"`` and ``"bias"``.
         k_bias:   the model's key-projection bias, shape ``(n_heads * head_dim,)``
                   or ``(n_heads, head_dim)``. Required by ``"bias"``.
+        rope:     the rest of the model's rotary geometry, a
+                  :class:`~turboquant_pro.rope_geometry.RotaryGeometry` (rotary
+                  dimension, pair layout, scaled frequencies); its ``theta`` is
+                  replaced by ``rope_theta``. ``None`` means full rotary in the
+                  rotate-half layout Hugging Face uses for Llama, Qwen, Mistral
+                  and Gemma. Read it with ``RotaryGeometry.from_config``.
     """
 
     _ZP_MODES = ("calibrated", "sparse", "bias")
@@ -209,6 +215,7 @@ class PerChannelKV:
         zero_point: str = "calibrated",
         rope_theta: float | None = None,
         k_bias: np.ndarray | None = None,
+        rope=None,
     ):
         if bits not in _SUPPORTED_BITS:
             raise ValueError(f"bits must be one of {_SUPPORTED_BITS}, got {bits}")
@@ -241,22 +248,32 @@ class PerChannelKV:
         # zero-calibration default (per-block quantiles / NF4). Shape (H,D,L) or (D,L).
         self.calibrated_levels: np.ndarray | None = None
         self.rope_theta = rope_theta
+        self.rope = rope
         self.k_bias = k_bias
         self.qmax = 2**bits - 1
 
     # ------------------------------------------------------------------ #
-    # RoPE geometry helpers (config-only; rotate_half convention)          #
+    # RoPE geometry helpers (config-only; see rope_geometry)              #
     # ------------------------------------------------------------------ #
 
     @staticmethod
-    def dc_channel_mask(rope_theta: float, head_dim: int, window: int) -> np.ndarray:
+    def dc_channel_mask(
+        rope_theta: float, head_dim: int, window: int, rope=None
+    ) -> np.ndarray:
         """Boolean ``(head_dim,)`` mask of channels whose rotary wavelength exceeds
         ``window`` -- the channels that carry the key DC offset (96--99% of its
-        mass, measured). Derived from the config alone."""
-        half = head_dim // 2
-        inv = rope_theta ** (-2.0 * np.arange(half) / head_dim)
-        wl = 2.0 * np.pi / inv
-        return np.tile(wl, 2)[:head_dim] > float(window)
+        mass, measured), and any channels that never rotate. Derived from the
+        config alone; ``rope`` (a ``RotaryGeometry``) gives the layout, rotary
+        dimension and scaling, default full rotary in the rotate-half layout."""
+        from .rope_geometry import RotaryGeometry
+
+        if rope is None:
+            geom = RotaryGeometry(float(rope_theta))
+        else:
+            geom = RotaryGeometry(
+                float(rope_theta), rope.rotary_dim, rope.layout, rope.inv_freq
+            )
+        return geom.long_wavelength_mask(head_dim, window)
 
     @staticmethod
     def rope_averaged_bias(
@@ -265,24 +282,29 @@ class PerChannelKV:
         head_dim: int,
         start: int,
         n: int,
+        rope=None,
     ) -> np.ndarray:
         """Position-averaged rotation of ``k_bias`` over ``[start, start + n)``.
 
         Returns ``(n_heads, head_dim)`` float32: the deterministic asym-NF4
         zero-point (validated: matches calibrated means on WikiText-2 ppl and
-        beats them on LongBench-qasper). ``k_bias`` is ``(n_heads, head_dim)``.
+        beats them on LongBench-qasper). ``k_bias`` is ``(n_heads, head_dim)``;
+        ``rope`` as in :meth:`dc_channel_mask`.
         """
-        half = head_dim // 2
-        inv = rope_theta ** (-2.0 * np.arange(half, dtype=np.float64) / head_dim)
-        pos = np.arange(start, start + n, dtype=np.float64)
-        ang = pos[:, None] * inv[None, :]
-        mc = np.cos(ang).mean(axis=0)
-        ms = np.sin(ang).mean(axis=0)
-        c_full = np.concatenate([mc, mc]).astype(np.float32)
-        s_full = np.concatenate([ms, ms]).astype(np.float32)
+        from .rope_geometry import RotaryGeometry
+
+        if rope is None:
+            geom = RotaryGeometry(float(rope_theta))
+        else:
+            geom = RotaryGeometry(
+                float(rope_theta), rope.rotary_dim, rope.layout, rope.inv_freq
+            )
         b = np.asarray(k_bias, dtype=np.float32)
-        rh = np.concatenate([-b[:, half:], b[:, :half]], axis=1)  # rotate_half(b)
-        return b * c_full[None, :] + rh * s_full[None, :]
+        if b.shape[-1] != head_dim:
+            raise ValueError(
+                f"k_bias has {b.shape[-1]} channels, head_dim is {head_dim}"
+            )
+        return geom.averaged_rotation(b, start, n)
 
     def _outliers(self, x: np.ndarray):
         """Per-channel top-``outlier_frac`` magnitude indices/values (dense-sparse)."""
@@ -349,13 +371,13 @@ class PerChannelKV:
                         f"{self.n_heads}; zero_point='bias' needs them equal"
                     )
                 mu_hd = self.rope_averaged_bias(
-                    self.k_bias, self.rope_theta, D, position_start, S
+                    self.k_bias, self.rope_theta, D, position_start, S, self.rope
                 )  # (H, D), identical for every batch item
                 mu = np.broadcast_to(mu_hd[None, :, :], (B, H, D))
                 nf4_mean = None  # recomputed at decode: zero stored metadata
                 zp_mode, zp_theta = "bias", self.rope_theta
             elif self.zero_point == "sparse":
-                dc = self.dc_channel_mask(self.rope_theta, D, S)  # (D,)
+                dc = self.dc_channel_mask(self.rope_theta, D, S, self.rope)  # (D,)
                 mu = x.mean(axis=2) * dc[None, None, :]  # (B,H,D), zero off-DC
                 # store only the DC channels: the mask is config-derived at decode
                 nf4_mean = mu[:, :, dc].astype(np.float32)  # (B,H,n_dc)
@@ -530,12 +552,12 @@ class PerChannelKV:
                         "decompress needs a PerChannelKV built with the same k_bias"
                     )
                 mu_hd = self.rope_averaged_bias(
-                    self.k_bias, c.rope_theta, D, c.position_start, S
+                    self.k_bias, c.rope_theta, D, c.position_start, S, self.rope
                 )
                 cent = cent + mu_hd[None, :, :, None]
             elif c.zp_mode == "sparse":
                 # expand the compact DC-channel means through the config mask
-                dc = self.dc_channel_mask(c.rope_theta, D, S)
+                dc = self.dc_channel_mask(c.rope_theta, D, S, self.rope)
                 mu = np.zeros((B, H, D), dtype=np.float32)
                 mu[:, :, dc] = c.nf4_mean
                 cent = cent + mu[..., None]

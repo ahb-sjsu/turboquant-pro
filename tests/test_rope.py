@@ -12,6 +12,7 @@ Usage:
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from turboquant_pro.rope import RoPEAwareQuantizer, RoPEFrequencyAnalyzer
 
@@ -72,27 +73,33 @@ class TestRoPEFrequencyAnalyzer:
         assert alloc.shape == (128,)
         assert alloc.dtype == np.uint8
 
-    def test_bit_allocation_pairs_match(self) -> None:
-        """Dimensions 2i and 2i+1 always have the same bit width."""
-        analyzer = RoPEFrequencyAnalyzer(head_dim=128, max_seq_len=8192)
-        alloc = analyzer.bit_allocation(default_bits=3, boost_bits=4)
-        for i in range(64):
-            assert alloc[2 * i] == alloc[2 * i + 1], (
-                f"Pair {i}: dim {2*i} has {alloc[2*i]} bits "
-                f"but dim {2*i+1} has {alloc[2*i+1]} bits"
-            )
+    @staticmethod
+    def _pairs(layout: str, n_pairs: int = 64):
+        """Channel pairs RoPE rotates together, per layout (issue #362)."""
+        if layout == "half":  # Hugging Face / vLLM rotate_half
+            return [(i, i + n_pairs) for i in range(n_pairs)]
+        return [(2 * i, 2 * i + 1) for i in range(n_pairs)]  # GPT-J
 
-    def test_boost_low_frequency(self) -> None:
+    @pytest.mark.parametrize("layout", ["half", "interleaved"])
+    def test_bit_allocation_pairs_match(self, layout) -> None:
+        """Both channels of a rotation pair always have the same bit width."""
+        analyzer = RoPEFrequencyAnalyzer(head_dim=128, max_seq_len=8192, layout=layout)
+        alloc = analyzer.bit_allocation(default_bits=3, boost_bits=4)
+        for i, (a, b) in enumerate(self._pairs(layout)):
+            assert alloc[a] == alloc[b], f"pair {i}: dims {a}, {b} differ"
+
+    @pytest.mark.parametrize("layout", ["half", "interleaved"])
+    def test_boost_low_frequency(self, layout) -> None:
         """Low-frequency dims (wavelength > max_seq_len) get boost_bits."""
-        analyzer = RoPEFrequencyAnalyzer(head_dim=128, max_seq_len=8192)
+        analyzer = RoPEFrequencyAnalyzer(head_dim=128, max_seq_len=8192, layout=layout)
         alloc = analyzer.bit_allocation(default_bits=3, boost_bits=4)
 
-        for pair_idx in range(64):
+        for pair_idx, (a, _b) in enumerate(self._pairs(layout)):
             wavelength = analyzer.wavelengths[pair_idx]
             expected_bits = 4 if wavelength > 8192 else 3
-            assert alloc[2 * pair_idx] == expected_bits, (
+            assert alloc[a] == expected_bits, (
                 f"Pair {pair_idx} (wavelength={wavelength:.1f}): "
-                f"expected {expected_bits} bits, got {alloc[2 * pair_idx]}"
+                f"expected {expected_bits} bits, got {alloc[a]}"
             )
 
     def test_summary_keys(self) -> None:

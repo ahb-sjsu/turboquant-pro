@@ -99,6 +99,26 @@
   with a multiple of the cache's KV heads attends in Hugging Face's `repeat_kv` order. `fused_decode`,
   `fused_decode_pck` and `fused_decode_cuda` take `scale` too. Each is checked against decompress-then-attend.
 
+### 2026-12-21: red-team fixes, fourth batch (tracking issue #384)
+- **One reading of the model's attention geometry** (#362, #359). The new `turboquant_pro.rope_geometry`
+  module reads it from the config. That covers the RoPE pair layout (`half` for Hugging Face/vLLM
+  Llama, Qwen, Mistral, Gemma and Phi; `interleaved` for GPT-J), partial rotary (`partial_rotary_factor`,
+  `rotary_dim`, `rotary_pct`), theta from `rope_theta` or transformers 5's `rope_parameters`, and
+  `linear` and `llama3` RoPE scaling. Other scaling types are logged as not modelled. `rope.py`'s bit
+  allocation used GPT-J pairs while `PerChannelKV`'s DC-channel mask used rotate-half, so the
+  RoPE-aware presets boosted the wrong channels on Hugging Face models. Both now use the shared module,
+  as do the `"bias"` zero-point and `rope_aware_k`. `rope_aware_k` used to protect Phi-2's unrotated
+  channels. The rotation is tested against transformers' own Llama (plain and Llama 3.1-scaled) and
+  GPT-J code.
+- `AutoConfig.from_dict` reads multimodal configs from their `text_config` and logs the fields it has to
+  default. It refuses multi-head latent attention and key/value head sizes that differ. It records
+  sliding-window, hybrid and chunked layers in `layer_problems`. `TurboQuantCache(config=...)` and
+  `enable_turboquant_cache` refuse such models by name, and the cache refuses keys and values of
+  different shapes; DeepSeek-shaped K/V used to crash in `torch.cat`. The registry adds Llama 3.1 8B,
+  Qwen3 8B and Phi-2, and gives Gemma 2 and Mistral 7B v0.1 their 4096-token sliding windows. All of
+  these values come from the published `config.json` files. `quantize_weight_rows` refuses `bits=1`,
+  which divided by zero.
+
 ### 2026-11-28: `tqp plan leakage` reads its verdict against a noise floor
 - The holder is estimated from a sample, and an estimated holder always shows a little information. The first
   version applied the exact-model threshold (1e-6 bits) anyway, and called a holder whose rows had been shuffled

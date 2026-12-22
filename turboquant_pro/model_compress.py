@@ -158,6 +158,9 @@ def _analyze_matrix(
 def quantize_weight_rows(W, bits: int):
     """Uniform symmetric per-row (output-channel) absmax quantize->dequantize
     (torch). The same matched control as the section-2.2 experiments."""
+    if isinstance(bits, bool) or not isinstance(bits, int) or bits < 2:
+        # one bit leaves qmax = 0: every scale divides by zero (NaN weights)
+        raise ValueError(f"bits must be an integer >= 2, got {bits!r}")
     qmax = 2 ** (bits - 1) - 1
     amax = W.abs().amax(dim=1, keepdim=True).clamp_min(1e-8)
     scale = amax / qmax
@@ -169,50 +172,71 @@ def rope_protected_rows(
     head_dim: int,
     inv_freq,
     protect_frac: float = 0.125,
+    *,
+    layout: str = "half",
+    rotary_dim: int | None = None,
 ) -> np.ndarray:
     """Boolean mask over W^K's output rows: True = long-wavelength (protect).
 
-    Rows map to key channels; channel ``c`` pairs with rotary frequency index
-    ``(c mod head_dim) mod (head_dim/2)``. The ``protect_frac`` fraction of
-    frequency indices with the longest wavelengths (smallest ``inv_freq``) is
-    protected -- default 0.125, the measured 87%-recovery octile.
+    Rows map to key channels (row ``c`` is channel ``c mod head_dim``). Of the
+    rotary frequency indices, the ``protect_frac`` fraction with the longest
+    wavelengths (smallest ``inv_freq``) is protected -- default 0.125, the
+    measured 87%-recovery octile -- along with both channels of each pair, in
+    the model's ``layout`` (see :mod:`turboquant_pro.rope_geometry`). With
+    partial rotary (``rotary_dim < head_dim``) ``inv_freq`` has
+    ``rotary_dim / 2`` entries and channels past ``rotary_dim``, which never
+    rotate, are not protected.
     """
-    half = head_dim // 2
+    from .rope_geometry import RotaryGeometry
+
+    r = head_dim if rotary_dim is None else int(rotary_dim)
     inv = np.asarray(inv_freq, dtype=np.float64).reshape(-1)
-    if inv.shape[0] != half:
+    if inv.shape[0] != r // 2:
         raise ValueError(
-            f"inv_freq has {inv.shape[0]} entries, expected head_dim/2 = {half}"
+            f"inv_freq has {inv.shape[0]} entries, expected rotary_dim/2 = "
+            f"{r // 2} (head_dim/2 with full rotary)"
         )
-    n_protect = max(1, int(round(protect_frac * half)))
-    protected_f = np.argsort(inv)[:n_protect]  # smallest inv_freq = longest lambda
-    f = (np.arange(out_features) % head_dim) % half
-    return np.isin(f, protected_f)
+    n_protect = max(1, int(round(protect_frac * (r // 2))))
+    protected = np.sort(inv)[:n_protect]  # smallest inv_freq = longest lambda
+    geom = RotaryGeometry(10000.0, None if r == head_dim else r, layout, tuple(inv))
+    ch = geom.channel_inv_freq(head_dim)
+    chan = (ch > 0) & (ch <= protected[-1])
+    return chan[np.arange(out_features) % head_dim]
 
 
-def _model_inv_freq(model, head_dim: int):
-    """The model's own rotary ``inv_freq`` buffer (rope_scaling included), or a
-    config-derived fallback, or ``None`` when RoPE geometry is undeterminable."""
-    half = head_dim // 2
+def _model_rope(model, head_dim: int):
+    """``(inv_freq, layout, rotary_dim)`` for the model's keys: its own rotary
+    ``inv_freq`` buffer (rope_scaling included) when it has one of the right
+    size, else the frequencies its config describes; ``None`` when the config
+    gives no RoPE geometry. Layout and rotary dimension come from the config
+    (see :mod:`turboquant_pro.rope_geometry`)."""
+    from .rope_geometry import (
+        RotaryGeometry,
+        UnsupportedArchitecture,
+        rope_layout,
+        rope_parameters,
+        rotary_dim,
+    )
+
+    cfg = getattr(model, "config", None)
+    try:
+        r = rotary_dim(cfg, head_dim) if cfg is not None else head_dim
+    except UnsupportedArchitecture as e:
+        logger.warning("rope_aware_k: %s", e)
+        return None
+    layout = rope_layout(cfg) if cfg is not None else "half"
     for mod in model.modules():
         buf = getattr(mod, "inv_freq", None)
-        if buf is not None and getattr(buf, "shape", (0,))[-1] == half:
-            return buf.detach().float().cpu().numpy()
-    cfg = getattr(model, "config", None)
-    theta = None
-    if cfg is not None:
-        theta = getattr(cfg, "rope_theta", None)
-        if theta is None:
-            # transformers 5.x can nest it in a rope-parameters dict
-            rp = getattr(cfg, "rope_parameters", None) or {}
-            theta = rp.get("rope_theta") if isinstance(rp, dict) else None
-    if theta is None:
+        if buf is not None and getattr(buf, "shape", (0,))[-1] == r // 2:
+            return buf.detach().float().cpu().numpy(), layout, r
+    if cfg is None or rope_parameters(cfg).get("rope_theta") is None:
         return None
+    geom, notes = RotaryGeometry.from_config(cfg, head_dim)
     logger.warning(
-        "no inv_freq buffer found; deriving from rope_theta=%s "
-        "(rope_scaling, if any, is NOT reflected)",
-        theta,
+        "no inv_freq buffer found; deriving the key frequencies from the " "config%s",
+        ("; " + "; ".join(notes)) if notes else "",
     )
-    return float(theta) ** (-np.arange(half, dtype=np.float64) / half)
+    return geom.pair_inv_freq(head_dim), layout, r
 
 
 # ─── Main compressor ─────────────────────────────────────────
@@ -677,7 +701,7 @@ class ModelCompressor:
                     head_dim = hidden // n_heads
 
         k_mask_cache: dict[int, np.ndarray] = {}
-        inv_freq = None
+        rope_geom = None
         if rope_aware_k:
             if head_dim is None:
                 logger.warning(
@@ -686,8 +710,8 @@ class ModelCompressor:
                 )
                 rope_aware_k = False
             else:
-                inv_freq = _model_inv_freq(self._model, head_dim)
-                if inv_freq is None:
+                rope_geom = _model_rope(self._model, head_dim)
+                if rope_geom is None:
                     logger.warning(
                         "rope_aware_k: no rotary geometry found (no inv_freq "
                         "buffer, no config.rope_theta) — K rows will not be "
@@ -702,8 +726,14 @@ class ModelCompressor:
             if rope_aware_k and "k_proj" in name:
                 out_f = W.shape[0]
                 if out_f not in k_mask_cache:
+                    inv_freq, layout, r = rope_geom
                     k_mask_cache[out_f] = rope_protected_rows(
-                        out_f, head_dim, inv_freq, k_protect_frac
+                        out_f,
+                        head_dim,
+                        inv_freq,
+                        k_protect_frac,
+                        layout=layout,
+                        rotary_dim=r,
                     )
                 mask = torch.from_numpy(k_mask_cache[out_f]).to(W.device)
                 if k_protect_bits is not None:

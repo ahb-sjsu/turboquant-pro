@@ -166,6 +166,21 @@
           "type": "number",
           "exclusiveMinimum": 0
         },
+        "rope_layout": {
+          "type": "string",
+          "enum": ["half", "interleaved"]
+        },
+        "rotary_dim": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "rope_scaling": {
+          "type": ["object", "null"]
+        },
+        "layer_problems": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
         "estimated_kv_cache_gb": {
           "type": "number",
           "minimum": 0

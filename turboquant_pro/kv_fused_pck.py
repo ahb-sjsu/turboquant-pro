@@ -71,10 +71,10 @@ def _grid_params(q_kv: PerChannelKV, c: CompressedPerChannelKV):
                     "built with the same k_bias"
                 )
             mu = q_kv.rope_averaged_bias(
-                q_kv.k_bias, c.rope_theta, D, c.position_start, S
+                q_kv.k_bias, c.rope_theta, D, c.position_start, S, q_kv.rope
             )
         elif c.zp_mode == "sparse":
-            dc = q_kv.dc_channel_mask(c.rope_theta, D, S)
+            dc = q_kv.dc_channel_mask(c.rope_theta, D, S, q_kv.rope)
             mu = np.zeros((H, D), dtype=np.float32)
             mu[:, dc] = c.nf4_mean[0]
         elif c.nf4_mean is not None:

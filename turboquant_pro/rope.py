@@ -6,10 +6,14 @@
 RoPE-aware KV cache quantization.
 
 Rotary Position Embeddings (RoPE) apply sinusoidal rotations at different
-frequencies to pairs of head dimensions.  Low-frequency pairs (small
-index) carry long-range positional information — a single rotation cycle
-spans more positions than the context window — and are therefore more
-sensitive to quantization noise.
+frequencies to pairs of head dimensions.  Frequency index ``i`` turns at
+``base ** (-2i / rotary_dim)``, so the low-frequency pairs are the ones with
+LARGE ``i``.  They carry long-range positional information (a single turn
+spans more positions than the context window) and are more sensitive to
+quantization noise.  Which channels make up pair ``i`` depends on the model:
+Hugging Face and vLLM rotate ``(i, i + rotary_dim/2)`` for Llama, Qwen,
+Mistral and Gemma (the default here); GPT-J rotates ``(2i, 2i + 1)``.  See
+:mod:`turboquant_pro.rope_geometry`.
 
 This module provides:
 
@@ -40,6 +44,7 @@ from typing import Any
 import numpy as np
 
 from .core import CompressedKV, TurboQuantKV
+from .rope_geometry import HALF, RotaryGeometry
 
 # ------------------------------------------------------------------ #
 # RoPE frequency analysis                                             #
@@ -50,13 +55,20 @@ class RoPEFrequencyAnalyzer:
     """Analyze RoPE frequency spectrum and compute per-dimension bit allocation.
 
     RoPE applies sinusoidal rotations at different frequencies to pairs of
-    head dimensions.  Low-frequency pairs (small index) carry long-range
+    head dimensions.  Low-frequency pairs (large index) carry long-range
     positional information and are more sensitive to quantization noise.
 
     Args:
         head_dim: Dimension per attention head (must be even).
         base: RoPE base frequency (default 10000.0 for LLaMA/Gemma).
         max_seq_len: Maximum context length to consider.
+        layout: ``"half"`` (Hugging Face / vLLM for Llama, Qwen, Mistral,
+            Gemma; the default) or ``"interleaved"`` (GPT-J).
+        rotary_dim: channels that rotate (partial rotary, e.g. Phi-2);
+            ``None`` means all.  Channels past it never turn and count as
+            infinitely long wavelengths.
+        inv_freq: per-pair angular speeds when RoPE scaling changes them
+            (``rotary_dim // 2`` values); default ``base ** (-2i / rotary_dim)``.
     """
 
     def __init__(
@@ -64,6 +76,9 @@ class RoPEFrequencyAnalyzer:
         head_dim: int = 128,
         base: float = 10000.0,
         max_seq_len: int = 8192,
+        layout: str = HALF,
+        rotary_dim: int | None = None,
+        inv_freq=None,
     ) -> None:
         if head_dim % 2 != 0:
             raise ValueError(f"head_dim must be even, got {head_dim}")
@@ -71,18 +86,20 @@ class RoPEFrequencyAnalyzer:
         self.head_dim = head_dim
         self.base = base
         self.max_seq_len = max_seq_len
-
-        n_pairs = head_dim // 2
-        i = np.arange(n_pairs, dtype=np.float64)
-
-        # RoPE frequency for each pair: 1 / (base ** (2i / head_dim))
-        self.frequencies: np.ndarray = (1.0 / (base ** (2.0 * i / head_dim))).astype(
-            np.float64
+        self.geometry = RotaryGeometry(
+            float(base),
+            None if rotary_dim in (None, head_dim) else int(rotary_dim),
+            layout,
+            None if inv_freq is None else tuple(np.asarray(inv_freq).ravel()),
         )
+        self.layout = layout
 
-        # Wavelength: how many positions before the rotation repeats
-        self.wavelengths: np.ndarray = (2.0 * math.pi / self.frequencies).astype(
-            np.float64
+        # Angular speed and wavelength of each frequency index (pair), and of
+        # each channel in the model's layout.
+        self.frequencies: np.ndarray = self.geometry.pair_inv_freq(head_dim)
+        self.wavelengths: np.ndarray = 2.0 * math.pi / self.frequencies
+        self.channel_wavelengths: np.ndarray = self.geometry.channel_wavelengths(
+            head_dim
         )
 
     # ------------------------------------------------------------------ #
@@ -97,10 +114,11 @@ class RoPEFrequencyAnalyzer:
         """Compute per-dimension bit widths based on RoPE wavelength.
 
         Dimensions whose wavelength exceeds *max_seq_len* (i.e. the
-        rotation does not complete a full cycle within the context window)
-        are allocated *boost_bits*.  All other dimensions receive
-        *default_bits*.  Each pair ``(2i, 2i+1)`` receives the same
-        bit width because RoPE rotates them together.
+        rotation does not complete a full cycle within the context window,
+        or never turns) are allocated *boost_bits*.  All other dimensions
+        receive *default_bits*.  Both channels of a pair receive the same
+        bit width because RoPE rotates them together; which channels pair
+        up follows ``layout``.
 
         Args:
             default_bits: Bit width for high-frequency dimensions.
@@ -110,10 +128,7 @@ class RoPEFrequencyAnalyzer:
             ``(head_dim,)`` uint8 array of per-dimension bit widths.
         """
         alloc = np.full(self.head_dim, default_bits, dtype=np.uint8)
-        for pair_idx in range(self.head_dim // 2):
-            if self.wavelengths[pair_idx] > self.max_seq_len:
-                alloc[2 * pair_idx] = boost_bits
-                alloc[2 * pair_idx + 1] = boost_bits
+        alloc[self.channel_wavelengths > self.max_seq_len] = boost_bits
         return alloc
 
     # ------------------------------------------------------------------ #
@@ -171,6 +186,9 @@ class RoPEAwareQuantizer:
         max_seq_len: Maximum context length.
         use_gpu: Use GPU for compression.
         seed: Random seed.
+        layout, rotary_dim, inv_freq: the model's rotary geometry, as in
+            :class:`RoPEFrequencyAnalyzer` (default: full rotary, rotate-half
+            pairs, unscaled).  ``AutoConfig`` reads them from the model config.
     """
 
     def __init__(
@@ -183,6 +201,9 @@ class RoPEAwareQuantizer:
         max_seq_len: int = 8192,
         use_gpu: bool = False,
         seed: int | None = None,
+        layout: str = HALF,
+        rotary_dim: int | None = None,
+        inv_freq=None,
     ) -> None:
         self.head_dim = head_dim
         self.n_heads = n_heads
@@ -194,6 +215,9 @@ class RoPEAwareQuantizer:
             head_dim=head_dim,
             base=rope_base,
             max_seq_len=max_seq_len,
+            layout=layout,
+            rotary_dim=rotary_dim,
+            inv_freq=inv_freq,
         )
         alloc = self._analyzer.bit_allocation(
             default_bits=default_bits,
