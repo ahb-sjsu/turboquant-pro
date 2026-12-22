@@ -328,7 +328,9 @@ class TestSerialization:
     ) -> None:
         with tempfile.NamedTemporaryFile(suffix=".npz", delete=False) as f:
             path = f.name
-            fitted_pca.save(path)
+        # Saved after the handle closes: save() replaces the file atomically,
+        # and Windows refuses to replace a file that is still open.
+        fitted_pca.save(path)
 
         loaded = PCAMatryoshka.load(path)
         assert loaded.input_dim == fitted_pca.input_dim

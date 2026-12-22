@@ -8,10 +8,16 @@ and every sample is written to the heartbeat file. The GPU reading is stubbed.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
 import pytest
+
+# Stopping the child kills its process group (os.killpg), as in a Linux pod.
+needs_killpg = pytest.mark.skipif(
+    not hasattr(os, "killpg"), reason="stopping the child needs os.killpg (POSIX)"
+)
 
 sys.path.insert(
     0, str(Path(__file__).resolve().parents[1] / "benchmarks" / "kvquant_matrix")
@@ -42,6 +48,7 @@ def test_child_exit_code_passes_through(tmp_path, monkeypatch):
     assert hb["state"] == "exited rc=3" and hb["last"] == "work"
 
 
+@needs_killpg
 def test_deadline_stops_the_child(tmp_path, monkeypatch):
     rc, hb = _run(
         tmp_path,
@@ -55,6 +62,7 @@ def test_deadline_stops_the_child(tmp_path, monkeypatch):
     assert "deadline" in hb["state"]
 
 
+@needs_killpg
 def test_idle_gpu_after_warmup_stops_the_child(tmp_path, monkeypatch):
     rc, hb = _run(
         tmp_path,
