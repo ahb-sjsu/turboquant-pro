@@ -445,33 +445,10 @@ class TurboQuantPGVector:
         if len(embedding) != self.dim:
             raise ValueError(f"Expected dim={self.dim}, got {len(embedding)}")
 
-        # L2 norm
-        norm = float(np.linalg.norm(embedding))
-
-        # Normalize to unit vector
-        if norm > 1e-30:
-            unit = embedding / norm
-        else:
-            unit = embedding
-
-        # Rotate
-        rotated = self._rotate(unit)
-
-        # Quantize
-        indices = np.searchsorted(self.boundaries, rotated).astype(np.uint8)
-
-        # Pack
-        packed = self._pack_bits_cpu(indices)
-
-        return CompressedEmbedding(
-            packed_bytes=packed.tobytes(),
-            norm=norm,
-            dim=self.dim,
-            bits=self.bits,
-            rotation=self.rotation,
-            seed=self.seed,
-            codebook=self.codebook,
-        )
+        # The batch code on one row, so a vector encodes to the same record
+        # alone or in a batch (np.linalg.norm of a vector and of a row of a
+        # matrix sum in different orders and can differ in the last bit).
+        return self._compress_rows_cpu(embedding.reshape(1, -1))[0]
 
     def decompress_embedding(self, compressed: CompressedEmbedding) -> np.ndarray:
         """Decompress a single embedding back to float32.
@@ -532,7 +509,10 @@ class TurboQuantPGVector:
 
         if gpu:
             return self._compress_batch_gpu(embeddings)
+        return self._compress_rows_cpu(embeddings)
 
+    def _compress_rows_cpu(self, embeddings: np.ndarray) -> list[CompressedEmbedding]:
+        """CPU compression of an ``(n, dim)`` float32 array, one record per row."""
         results = []
         # Vectorized norms
         norms = np.linalg.norm(embeddings, axis=1)

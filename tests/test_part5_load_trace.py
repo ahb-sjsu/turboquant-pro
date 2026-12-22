@@ -9,6 +9,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+# The tracer reports a Linux pod's CPU set and cgroup (os.sched_getaffinity,
+# /sys/fs/cgroup); it has nothing to report elsewhere.
+pytestmark = pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="traces Linux pods only"
+)
+
 KVDIR = Path(__file__).resolve().parents[1] / "benchmarks" / "kvquant_matrix"
 sys.path.insert(0, str(KVDIR))
 

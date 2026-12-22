@@ -238,7 +238,7 @@ jobs:
           pip install -e . pytest pyyaml jsonschema
 
       - name: Run tests
-        run: pytest tests/ -q
+        run: pytest tests/ -q --continue-on-collection-errors
 
   # CPU torch + transformers lane. The numpy-only matrix above skips every
   # torch-gated file; this lane runs them for real on CPU wheels so a

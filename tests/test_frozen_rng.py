@@ -15,7 +15,9 @@ Three kinds of check:
 from __future__ import annotations
 
 import importlib.util
+import math
 import pathlib
+import platform
 import sys
 
 import numpy as np
@@ -50,6 +52,13 @@ PERM_7_10 = [8, 0, 7, 1, 3, 6, 2, 4, 5, 9]
 CHOICE_11_5 = [-1.0, -1.0, 1.0, -1.0, 1.0]
 PERM_11_12_AFTER = [2, 8, 7, 10, 1, 9, 6, 5, 11, 4, 0, 3]
 NORMAL_2026_2M_XOR_SUM = (121253686475944714, 4642226106182676400)
+# The same 2,000,000 normals split at r_nor: the XOR of the draws inside (-r, r),
+# whose values use no C-library function, the number of tail draws, and the fsum of
+# the tail draws' magnitudes. Computed with this generator on glibc 2.39, NumPy
+# 2.5.5, in the run that matched NORMAL_2026_2M_XOR_SUM and NumPy draw for draw.
+NORMAL_2026_2M_INNER_XOR = 123494092293930745
+NORMAL_2026_2M_TAIL_COUNT = 520
+NORMAL_2026_2M_TAIL_ABS_FSUM = 2031.5881212269821
 
 SEEDS = [0, 1, 7, 42, 2**32 - 1, 2**32, 2**64 + 3, 2**128 + 7]
 
@@ -78,6 +87,11 @@ def test_normal_sign_and_permutation_known_answers():
     assert g.permutation(12).tolist() == PERM_11_12_AFTER
 
 
+@pytest.mark.skipif(
+    platform.libc_ver()[0] != "glibc",
+    reason="the known answer was written with glibc's log1p and exp; FORMAT_SPEC lets "
+    "another C library give tail draws that differ in their last bits (checked below)",
+)
 def test_two_million_normals_known_answer():
     """Exercises the vectorized path, the wedge and about 500 tail draws."""
     z = default_rng(2026).standard_normal(2_000_000)
@@ -87,6 +101,21 @@ def test_two_million_normals_known_answer():
         total += v
     total_bits = int(np.array([total]).view(np.uint64)[0])
     assert (xor, total_bits) == NORMAL_2026_2M_XOR_SUM
+
+
+def test_two_million_normals_agree_on_every_c_library():
+    """Draw for draw, only a tail value calls ``log1p`` (FORMAT_SPEC, Draws). The
+    draws inside (-r, r) match the glibc answer bit for bit, the stream has the same
+    tail draws in the same places, and their values agree to rounding. macOS arm64
+    gave an XOR differing in its two lowest bits and the same sum."""
+    z = default_rng(2026).standard_normal(2_000_000)
+    inner = np.abs(z) < zt.ZIGGURAT_NOR_R
+    assert int(np.bitwise_xor.reduce(z[inner].view(np.uint64))) == (
+        NORMAL_2026_2M_INNER_XOR
+    )
+    assert int((~inner).sum()) == NORMAL_2026_2M_TAIL_COUNT
+    tail = math.fsum(np.abs(z[~inner]).tolist())
+    assert abs(tail - NORMAL_2026_2M_TAIL_ABS_FSUM) <= 1e-9
 
 
 def test_vectorized_outputs_match_the_scalar_recurrence():

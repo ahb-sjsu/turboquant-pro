@@ -15,7 +15,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import resource
 import time
 
 import numpy as np
@@ -110,7 +109,17 @@ def draws(ds: Dataset, arm: str):
     return plan_pos, queries, fresh_pos
 
 
+try:
+    import resource
+except ImportError:  # Windows has no resource module
+    resource = None
+
+
 def cpu_seconds() -> float:
+    """User plus system CPU seconds of this process: getrusage where it exists
+    (the recorded runs), the process clock elsewhere."""
+    if resource is None:
+        return time.process_time()
     r = resource.getrusage(resource.RUSAGE_SELF)
     return r.ru_utime + r.ru_stime
 
