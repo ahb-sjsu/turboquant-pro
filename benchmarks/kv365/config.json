@@ -1,0 +1,30 @@
+{
+ "issue": 365,
+ "task": "LongBench qasper",
+ "questions": 200,
+ "harness": "benchmarks/tq_zp_lb_shard.py, unchanged; benchmarks/kv365/run.py selects the arm",
+ "models": [
+  {"key": "qwen2.5-7b-instruct", "model": "Qwen/Qwen2.5-7B-Instruct", "maxlen": 31500},
+  {"key": "llama3.1-8b-instruct", "model": "unsloth/Llama-3.1-8B-Instruct", "maxlen": 31500}
+ ],
+ "arms": {
+  "fp16": "NOQUANT=1, transformers DynamicCache",
+  "recipe": "CODEBOOK=nf4a KEY_BITS=4 VAL_BITS=4 GROUP=32 HOT=128 SINK=4 OUTLIER_FRAC=0.02 PREROPE=0 (the published LongBench configuration)",
+  "shipped": "TurboQuantCache(config=model.config) with defaults: hot_window 512, spill_block 256, key_bits 4, value_bits 4, outlier_frac 0.02, seed 0"
+ },
+ "decoding": "greedy, max_new_tokens 128 (LongBench dataset2maxlen), chat template, middle truncation to maxlen tokens",
+ "hardware": "one Quadro GV100 32 GB (Atlas GPU 1), memory-efficient SDPA forced, GQA heads expanded before attention",
+ "bootstrap": {"seed": 365, "resamples": 10000},
+ "bars": {
+  "B1": {"compare": ["shipped", "fp16"], "k_se": 2, "reads": "the shipped cache is not detectably worse than fp16"},
+  "B2": {"compare": ["shipped", "recipe"], "k_se": 2, "reads": "the shipped cache is not detectably worse than the published configuration"}
+ },
+ "reported_not_gated": {
+  "D_recipe": {"compare": ["recipe", "fp16"]},
+  "E1": {"compare": ["shipped", "fp16"], "band_floor": -1.86, "anchor": "published fp16 43.77 minus published recipe 41.91 on Qwen2.5-7B-Instruct qasper (RESULTS_rope_offsets.md)"}
+ },
+ "reference": {
+  "model_key": "qwen2.5-7b-instruct",
+  "run": "Atlas ~/item4c/out_zp_nf4a/qasper.0.jsonl, recipe arm, 2026-07-15, scored 42.35"
+ }
+}
