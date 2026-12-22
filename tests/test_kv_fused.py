@@ -129,3 +129,67 @@ def test_cache_fused_decode_matches_decompress_attend():
     ref = np.einsum("hs,hsd->hd", p, V)
     assert out.shape == (H, d)
     np.testing.assert_allclose(out, ref, atol=1e-4, rtol=1e-3)
+
+
+def _filled_cache(per_channel=False, H=2, d=64, n=300, seed=0):
+    from turboquant_pro import TurboQuantKVCache
+
+    rng = np.random.default_rng(seed)
+    cache = TurboQuantKVCache(
+        head_dim=d,
+        n_heads=H,
+        bits=3,
+        hot_window=64,
+        use_gpu=False,
+        per_channel_keys=per_channel,
+    )
+    for _ in range(n):
+        cache.append(
+            rng.standard_normal((H, d)).astype(np.float32),
+            rng.standard_normal((H, d)).astype(np.float32),
+        )
+    return cache, rng
+
+
+def _reference(cache, q, scale, softcap=None):
+    """Decompress-then-attend with grouped-query heads (HF repeat_kv order)."""
+    K = np.asarray(cache.get_keys(0, cache.length))[0]
+    V = np.asarray(cache.get_values(0, cache.length))[0]
+    group = q.shape[0] // K.shape[0]
+    K, V = np.repeat(K, group, axis=0), np.repeat(V, group, axis=0)
+    s = np.einsum("hd,hsd->hs", q, K) * scale
+    if softcap is not None:
+        s = softcap * np.tanh(s / softcap)
+    s -= s.max(-1, keepdims=True)
+    p = np.exp(s)
+    p /= p.sum(-1, keepdims=True)
+    return np.einsum("hs,hsd->hd", p, V)
+
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("per_channel", [False, True])
+@pytest.mark.parametrize(
+    "group, scale, softcap",
+    [
+        (4, None, None),  # GQA: 8 query heads over 2 KV heads
+        (1, 168**-0.5, None),  # Gemma 3 27B: query_pre_attn_scalar = 168
+        (2, 256**-0.5, 50.0),  # Gemma 2: soft-capped logits
+    ],
+)
+def test_fused_decode_gqa_scale_and_softcap(per_channel, group, scale, softcap):
+    """Issue #364: scale, soft-capping and GQA match a reference attention."""
+    cache, rng = _filled_cache(per_channel=per_channel)
+    H, d = cache.n_heads, cache.head_dim
+    q = rng.standard_normal((H * group, d)).astype(np.float32)
+    out = cache.fused_decode(q, scale=scale, softcap=softcap)
+    want = _reference(cache, q, d**-0.5 if scale is None else scale, softcap)
+    assert out.shape == (H * group, d)
+    np.testing.assert_allclose(out, want, atol=1e-4, rtol=1e-3)
+
+
+def test_fused_decode_refuses_a_query_head_count_that_is_not_a_multiple():
+    cache, rng = _filled_cache()
+    with pytest.raises(ValueError, match="multiple"):
+        cache.fused_decode(rng.standard_normal((3, cache.head_dim)).astype(np.float32))

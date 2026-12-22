@@ -77,6 +77,28 @@
   decompressed. `run_autotune` raises instead of calling `sys.exit` and checks its table and column names.
   `tqp replay --help` says it runs the claims file's commands.
 
+### 2026-12-21: red-team fixes, third batch (tracking issue #384)
+- **The readers agree** (#368). FORMAT_SPEC now defines trailers (`id u8, payload_len u32, payload, 8-byte
+  digest`, filling the code block after the codes): the Python, reference and Rust readers decode a record
+  with whole trailers as if they were absent and reject stray bytes (the Python readers used to raise on any
+  trailer). `format.pack` takes `trailers=`, and `format.read_trailers` returns them. All three readers reject
+  a NaN or infinite norm, which `pack` refuses to write, and `pack` refuses codes of the wrong length. TQIX
+  `meta` may not repeat a key (Python kept the last value, Rust the first), and array dtypes are the
+  little-endian whitelist the Rust reader already used; writers convert to little-endian. The RFC says
+  `tqp format migrate` is not implemented yet. Four more malformed files join the corpus.
+- **GPU paths past their limits** (#357). `gpu_batch_rotate_quantize` launched one grid row per vector, so
+  65,536 rows or more failed with `CUDA_ERROR_INVALID_VALUE`; it and `gpu_batch_quantize` now launch in
+  chunks. The ADC, L2 and Hamming search kernels index the corpus with 64-bit offsets. `gpu_adc_search`
+  refuses a quantizer that is not 3-bit and records written with other parameters (bits, dim, seed,
+  rotation, codebook, code length), where it used to read garbage; its scores are documented as inner
+  products with the unit query (a cosine only for unit-length stored vectors), and `GPUADCCorpus` keeps a
+  corpus on the GPU for repeated queries instead of uploading it on every call.
+- **Fused decode takes the model's attention** (#364). `TurboQuantKVCache.fused_decode` accepts `scale`
+  (Gemma's `query_pre_attn_scalar ** -0.5`; `1/sqrt(head_dim)` stays the default), `softcap` (Gemma 2's
+  logit soft-cap; the cold term is then reconstructed, still exact), and grouped-query attention: a query
+  with a multiple of the cache's KV heads attends in Hugging Face's `repeat_kv` order. `fused_decode`,
+  `fused_decode_pck` and `fused_decode_cuda` take `scale` too. Each is checked against decompress-then-attend.
+
 ### 2026-11-28: `tqp plan leakage` reads its verdict against a noise floor
 - The holder is estimated from a sample, and an estimated holder always shows a little information. The first
   version applied the exact-model threshold (1e-6 bits) anyway, and called a holder whose rows had been shuffled

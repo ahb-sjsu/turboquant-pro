@@ -143,7 +143,15 @@ def _kernel(cp, name, src):
 
 
 def fused_decode_cuda(
-    q, kcodes, vcodes, norm_k, norm_v, tq, method="warp", return_partials=False
+    q,
+    kcodes,
+    vcodes,
+    norm_k,
+    norm_v,
+    tq,
+    method="warp",
+    return_partials=False,
+    scale=None,
 ):
     """Fused KV-decode on GPU. ``q`` (H, d); codes (H, S, d) uint8; norms (H, S).
 
@@ -171,7 +179,9 @@ def fused_decode_cuda(
     nk = cp.ascontiguousarray(cp.asarray(norm_k, dtype=cp.float32))
     nv = cp.ascontiguousarray(cp.asarray(norm_v, dtype=cp.float32))
     ncent = int(cent.shape[0])
-    scale = np.float32(1.0 / np.sqrt(d))
+    # The softmax scale: 1/sqrt(d) unless the model says otherwise (Gemma's
+    # query_pre_attn_scalar, issue #364).
+    scale = np.float32(1.0 / np.sqrt(d) if scale is None else scale)
 
     if method == "warp":
         if d % 32 or d // 32 > 16:

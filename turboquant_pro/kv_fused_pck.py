@@ -315,11 +315,13 @@ def fused_decode_pck(
     norm_v,
     tq,
     xp=np,
+    scale=None,
 ):
     """Full decode step: fp16 hot window + per-channel-coded cold keys with
-    PolarQuant values, merged by online softmax. Exact vs decompress-then-attend."""
+    PolarQuant values, merged by online softmax. Exact vs decompress-then-attend.
+    ``scale`` defaults to ``1/sqrt(d)``."""
     d = q.shape[-1]
-    scale = 1.0 / np.sqrt(d)
+    scale = 1.0 / np.sqrt(d) if scale is None else float(scale)
     parts = []
     if key_container is not None and key_container.shape[2] > 0:
         parts.append(

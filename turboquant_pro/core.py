@@ -1183,7 +1183,14 @@ class TurboQuantKVCache:
             )
         return self._pck_blocks
 
-    def fused_decode(self, query: np.ndarray, method: str = "warp") -> np.ndarray:
+    def fused_decode(
+        self,
+        query: np.ndarray,
+        method: str = "warp",
+        *,
+        scale: float | None = None,
+        softcap: float | None = None,
+    ) -> np.ndarray:
         """One decode-step attention output over the whole cache, fused.
 
         Combines the fp16 hot window with the coded cold pages by online softmax,
@@ -1198,21 +1205,54 @@ class TurboQuantKVCache:
         w.r.t. decompress-then-attend (see ``docs/DESIGN_fused_kv_decode.md``).
 
         Args:
-            query: ``(n_heads, head_dim)`` or ``(1, n_heads, 1, head_dim)``.
+            query: ``(n_q_heads, head_dim)`` or ``(1, n_q_heads, 1, head_dim)``,
+                where ``n_q_heads`` is a multiple of the cache's KV heads. Under
+                grouped-query attention query head ``j`` attends with KV head
+                ``j // (n_q_heads // n_heads)``, the order ``repeat_kv`` uses in
+                Hugging Face; each group member is one more pass over the codes.
             method: cold-term kernel variant (``"warp"`` default).
+            scale: softmax scale; ``1/sqrt(head_dim)`` by default. Gemma 2 and
+                3 use ``query_pre_attn_scalar ** -0.5`` (issue #364).
+            softcap: attention logit soft-cap (Gemma 2: 50.0), applied as
+                ``softcap * tanh(score / softcap)``. The cold term is then
+                computed by reconstruction (still exact w.r.t.
+                decompress-then-attend), since the fused kernels do not cap.
 
         Returns:
-            Attention output ``(n_heads, head_dim)``.
+            Attention output ``(n_q_heads, head_dim)``.
 
         Requires ``key_bits == value_bits`` and a full-QR rotation (head_dim<=4096).
         """
+        xp = self._tq._xp
+        q = xp.asarray(query, dtype=xp.float32).reshape(-1, self.head_dim)
+        n_q = int(q.shape[0])
+        if n_q % self.n_heads:
+            raise ValueError(
+                f"query has {n_q} heads; it must be a multiple of the cache's "
+                f"{self.n_heads} KV heads"
+            )
+        if scale is None:
+            scale = 1.0 / float(np.sqrt(self.head_dim))
+        if softcap is not None and not softcap > 0:
+            raise ValueError(f"softcap must be positive, got {softcap}")
+        group = n_q // self.n_heads
+        if group == 1:
+            return self._fused_decode_heads(q, method, float(scale), softcap)
+        qg = q.reshape(self.n_heads, group, self.head_dim)
+        out = xp.empty_like(qg)
+        for g in range(group):
+            out[:, g, :] = self._fused_decode_heads(
+                xp.ascontiguousarray(qg[:, g, :]), method, float(scale), softcap
+            )
+        return out.reshape(n_q, self.head_dim)
+
+    def _fused_decode_heads(self, q, method, scale, softcap):
+        """:meth:`fused_decode` for one query per KV head, ``q`` (n_heads, d)."""
         from .kv_fused import _cold_partials, _hot_partials, merge_partials
 
         if self._tq.key_bits != self._tq.value_bits:
             raise NotImplementedError("fused_decode requires key_bits == value_bits")
         xp = self._tq._xp
-        scale = 1.0 / float(np.sqrt(self.head_dim))
-        q = xp.asarray(query, dtype=xp.float32).reshape(self.n_heads, self.head_dim)
         parts = []
         if self.cold_length > 0:
             if self.per_channel_keys:
@@ -1226,7 +1266,7 @@ class TurboQuantKVCache:
                         and (self.head_dim % 32 or self.head_dim // 32 > 16)
                     )
                 blocks = None
-                if self._pck_fused_ok:
+                if self._pck_fused_ok and softcap is None:
                     try:
                         blocks = self._prepared_pck_blocks()
                     except NotImplementedError:
@@ -1245,7 +1285,9 @@ class TurboQuantKVCache:
                     vc_r = xp.ascontiguousarray(
                         xp.asarray(self.get_values(0, self.cold_length))[0]
                     )
-                    parts.append(_hot_partials(q, kc_r, vc_r, scale, xp))
+                    parts.append(
+                        _hot_partials(q, kc_r, vc_r, scale, xp, softcap=softcap)
+                    )
             else:
                 kc, vc = self._cold_codes(self._cold_keys), self._cold_codes(
                     self._cold_values
@@ -1253,7 +1295,7 @@ class TurboQuantKVCache:
                 nk, nv = self._cold_norms(self._cold_keys), self._cold_norms(
                     self._cold_values
                 )
-                if self._tq._gpu:
+                if self._tq._gpu and softcap is None:
                     from .kv_kernel import fused_decode_cuda
 
                     parts.append(
@@ -1266,10 +1308,15 @@ class TurboQuantKVCache:
                             self._tq,
                             method=method,
                             return_partials=True,
+                            scale=scale,
                         )
                     )
                 else:
-                    parts.append(_cold_partials(q, kc, vc, nk, nv, self._tq, scale, xp))
+                    parts.append(
+                        _cold_partials(
+                            q, kc, vc, nk, nv, self._tq, scale, xp, softcap=softcap
+                        )
+                    )
         if self.hot_length > 0:
             hk = xp.ascontiguousarray(
                 xp.concatenate([xp.asarray(k) for k in self._hot_keys], axis=2)[0]
@@ -1277,7 +1324,7 @@ class TurboQuantKVCache:
             hv = xp.ascontiguousarray(
                 xp.concatenate([xp.asarray(v) for v in self._hot_values], axis=2)[0]
             )
-            parts.append(_hot_partials(q, hk, hv, scale, xp))
+            parts.append(_hot_partials(q, hk, hv, scale, xp, softcap=softcap))
         if not parts:
             raise RuntimeError("cache is empty")
         return merge_partials(parts, xp)
