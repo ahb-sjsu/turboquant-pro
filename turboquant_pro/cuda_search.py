@@ -30,8 +30,8 @@ Usage::
         gpu_l2_search,
     )
 
-    # ADC search on TQ3-packed vectors
-    scores = gpu_adc_search(query_float, packed_db, norms_db, tq)
+    # ADC search on TQ3-packed vectors (inner product with the unit query)
+    top_k_indices, scores = gpu_adc_search(query_float, compressed_db, tq)
 
     # L2 (Euclidean) search on TQ3-packed vectors
     top_k_indices, dists = gpu_l2_search(query_float, compressed_db, tq)
@@ -96,7 +96,8 @@ void adc_3bit_search(
     __syncthreads();
 
     // Unpack 3-bit indices and compute dot product on the fly
-    const unsigned char* packed = db_packed + vid * packed_bytes_per_vec;
+    // 64-bit offset: vid * bytes overflows int past ~7.4M vectors at 768-d (#357).
+    const unsigned char* packed = db_packed + (long long)vid * packed_bytes_per_vec;
     float dot = 0.0f;
     int d = 0;
 
@@ -154,7 +155,8 @@ void adc_3bit_search(
         }
     }
 
-    // Scale by norm to get approximate cosine similarity
+    // Inner product of the unit query with the reconstructed vector (its
+    // stored norm included): a cosine only when the stored vectors are unit.
     scores[vid] = dot * db_norms[vid];
 }
 """
@@ -185,7 +187,8 @@ void l2_3bit_search(
     int vid = blockDim.x * blockIdx.x + threadIdx.x;
     if (vid >= n_vecs) return;
 
-    const unsigned char* packed = db_packed + vid * packed_bytes_per_vec;
+    // 64-bit offset: vid * bytes overflows int past ~7.4M vectors at 768-d (#357).
+    const unsigned char* packed = db_packed + (long long)vid * packed_bytes_per_vec;
     const float norm_x = db_norms[vid];
     float dist_sq = 0.0f;
 
@@ -264,7 +267,7 @@ void hamming_search(
     if (vid >= n_vecs) return;
 
     int dist = 0;
-    const unsigned long long* vec = db_packed + vid * n_words;
+    const unsigned long long* vec = db_packed + (long long)vid * n_words;
     for (int w = 0; w < n_words; w++) {
         dist += __popcll(query_packed[w] ^ vec[w]);
     }
@@ -301,78 +304,139 @@ def gpu_adc_search(
     tq: TurboQuantPGVector,
     top_k: int = 10,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Search TQ3-packed vectors using GPU ADC.
+    """Search 3-bit TurboQuant vectors on the GPU by asymmetric distance.
+
+    Scores are the inner product of the unit-normalised query with each
+    reconstructed vector, its stored norm included; they rank as cosine only
+    when the stored vectors are unit length. Each call uploads the corpus: for
+    repeated queries, keep :class:`GPUADCCorpus`.
 
     Args:
         query: Float32 query vector (dim,). Must be in the same space as
             the compressed vectors (raw or PCA-projected).
         compressed_list: List of CompressedEmbedding from TurboQuantPGVector.
-        tq: The TurboQuantPGVector instance used for compression.
+        tq: The TurboQuantPGVector instance used for compression (3-bit).
         top_k: Number of top results to return.
 
     Returns:
         Tuple of (top_k_indices, top_k_scores) as numpy arrays.
+
+    Raises:
+        ValueError: ``tq`` is not 3-bit, or a record was not written by a
+            quantizer with ``tq``'s parameters (the kernel unpacks 3-bit groups
+            against ``tq``'s centroids and would read garbage otherwise).
     """
-    if not _HAS_CUPY:
-        raise RuntimeError("CuPy required for GPU ADC search")
+    return GPUADCCorpus(compressed_list, tq).search(query, top_k=top_k)
 
-    dim = tq.dim
-    n_vecs = len(compressed_list)
-    packed_bytes_per = len(compressed_list[0].packed_bytes)
 
-    # Rotate query into quantization space
-    query = np.asarray(query, dtype=np.float32)
-    norm_q = float(np.linalg.norm(query))
-    if norm_q > 1e-10:
-        query_unit = query / norm_q
-    else:
-        query_unit = query
-    query_rotated = tq._rotate(query_unit)
+class GPUADCCorpus:
+    """A 3-bit compressed corpus held on the GPU for repeated ADC queries
+    (see :func:`gpu_adc_search`, which uploads it on every call)."""
 
-    # Stack all packed bytes into a contiguous array
-    packed_all = np.array(
-        [np.frombuffer(c.packed_bytes, dtype=np.uint8) for c in compressed_list],
-        dtype=np.uint8,
-    )
-    norms_all = np.array([c.norm for c in compressed_list], dtype=np.float32)
+    def __init__(self, compressed_list: list, tq: TurboQuantPGVector) -> None:
+        if not _HAS_CUPY:
+            raise RuntimeError("CuPy required for GPU ADC search")
+        if tq.bits != 3:
+            raise ValueError(f"GPU ADC search supports 3-bit codes only, got {tq.bits}")
+        if not compressed_list:
+            raise ValueError("compressed_list is empty")
+        from .packed_codes import packed_nbytes
 
-    # Transfer to GPU
-    query_gpu = cp.asarray(query_rotated)
-    packed_gpu = cp.asarray(packed_all)
-    norms_gpu = cp.asarray(norms_all)
-    centroids_gpu = cp.asarray(tq.centroids)
-    scores_gpu = cp.zeros(n_vecs, dtype=cp.float32)
+        need = packed_nbytes(tq.dim, 3)
+        want = (3, tq.dim, tq.seed, tq.rotation, tq.codebook)
+        for i, c in enumerate(compressed_list):
+            got = (
+                c.bits,
+                c.dim,
+                getattr(c, "seed", tq.seed),
+                getattr(c, "rotation", "qr"),
+                getattr(c, "codebook", "legacy"),
+            )
+            if got != want or len(c.packed_bytes) != need:
+                raise ValueError(
+                    f"record {i} has (bits, dim, seed, rotation, codebook) {got} and "
+                    f"{len(c.packed_bytes)} code bytes; the quantizer is {want} "
+                    f"with {need}"
+                )
+        self._tq = tq
+        self._n = len(compressed_list)
+        self._packed_bytes_per = need
+        packed_all = np.frombuffer(
+            b"".join(c.packed_bytes for c in compressed_list), dtype=np.uint8
+        ).reshape(self._n, need)
+        self._packed = cp.asarray(packed_all)
+        self._norms = cp.asarray(
+            np.array([c.norm for c in compressed_list], dtype=np.float32)
+        )
+        self._centroids = cp.asarray(np.asarray(tq.centroids, dtype=np.float32))
+        self._kernel = _get_kernel(
+            "adc_3bit_search", ADC_3BIT_KERNEL_SRC, "adc_3bit_search"
+        )
 
-    # Launch kernel
-    kernel = _get_kernel("adc_3bit_search", ADC_3BIT_KERNEL_SRC, "adc_3bit_search")
-    block = 256
-    grid = (n_vecs + block - 1) // block
-    kernel(
-        (grid,),
-        (block,),
-        (
-            query_gpu,
-            packed_gpu,
-            norms_gpu,
-            centroids_gpu,
-            scores_gpu,
-            np.int32(n_vecs),
-            np.int32(dim),
-            np.int32(packed_bytes_per),
-        ),
-    )
-    cp.cuda.Stream.null.synchronize()
+    def __len__(self) -> int:
+        return self._n
 
-    scores = cp.asnumpy(scores_gpu)
+    def search(
+        self, query: np.ndarray, top_k: int = 10
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Top-``top_k`` (indices, inner-product scores) for one query."""
+        tq = self._tq
+        if (
+            isinstance(top_k, bool)
+            or not isinstance(top_k, (int, np.integer))
+            or top_k < 1
+        ):
+            raise ValueError(f"top_k must be a positive integer, got {top_k!r}")
+        dim = tq.dim
+        n_vecs = self._n
+        packed_bytes_per = self._packed_bytes_per
 
-    # Top-k
-    if top_k >= n_vecs:
-        top_idx = np.argsort(scores)[::-1]
-    else:
-        top_idx = np.argpartition(scores, -top_k)[-top_k:]
-        top_idx = top_idx[np.argsort(scores[top_idx])[::-1]]
+        # Rotate query into quantization space
+        query = np.asarray(query, dtype=np.float32)
+        norm_q = float(np.linalg.norm(query))
+        if norm_q > 1e-10:
+            query_unit = query / norm_q
+        else:
+            query_unit = query
+        query_rotated = tq._rotate(query_unit)
 
-    return top_idx[:top_k], scores[top_idx[:top_k]]
+        # Only the query is uploaded per call.
+        query_gpu = cp.asarray(np.asarray(query_rotated, dtype=np.float32))
+        packed_gpu, norms_gpu, centroids_gpu = (
+            self._packed,
+            self._norms,
+            self._centroids,
+        )
+        scores_gpu = cp.zeros(n_vecs, dtype=cp.float32)
+        kernel = self._kernel
+        block = 256
+        grid = (n_vecs + block - 1) // block
+        kernel(
+            (grid,),
+            (block,),
+            (
+                query_gpu,
+                packed_gpu,
+                norms_gpu,
+                centroids_gpu,
+                scores_gpu,
+                np.int32(n_vecs),
+                np.int32(dim),
+                np.int32(packed_bytes_per),
+            ),
+        )
+        cp.cuda.Stream.null.synchronize()
+
+        scores = cp.asnumpy(scores_gpu)
+
+        # Top-k
+        if top_k >= n_vecs:
+            top_idx = np.argsort(scores)[::-1]
+        else:
+            top_idx = np.argpartition(scores, -top_k)[-top_k:]
+            top_idx = top_idx[np.argsort(scores[top_idx])[::-1]]
+
+        return top_idx[:top_k], scores[top_idx[:top_k]]
 
 
 def pack_binary(vectors: np.ndarray) -> np.ndarray:

@@ -481,6 +481,11 @@ _KERNEL_SOURCES = {
 }
 
 
+#: CUDA's limit on gridDim.y, and a launch size below the kernels' 32-bit index.
+_MAX_GRID_Y = 65_535
+_MAX_ELEMS_PER_LAUNCH = 1 << 30
+
+
 def get_gpu_kernel(name: str) -> object:
     """Lazily compile and cache a CuPy RawKernel.
 
@@ -541,8 +546,15 @@ def gpu_batch_quantize(
     n = flat.size
     out = cp.empty(n, dtype=cp.uint8)
     threads = 256
-    blocks = (n + threads - 1) // threads
-    kernel((blocks,), (threads,), (flat, out, boundaries, n))
+    # The kernel indexes with a 32-bit int: launch in chunks below 2**31.
+    for start in range(0, n, _MAX_ELEMS_PER_LAUNCH):
+        m = min(_MAX_ELEMS_PER_LAUNCH, n - start)
+        blocks = (m + threads - 1) // threads
+        kernel(
+            (blocks,),
+            (threads,),
+            (flat[start : start + m], out[start : start + m], boundaries, m),
+        )
     return out.reshape(x_rotated.shape)
 
 
@@ -572,9 +584,25 @@ def gpu_batch_rotate_quantize(
         raise RuntimeError("CuPy not available for GPU kernels")
     kernel = get_gpu_kernel(_FUSED_KERNEL_NAMES[bits])
     N, dim = x_unit.shape
+    x_unit = cp.ascontiguousarray(x_unit)
     out = cp.empty((N, dim), dtype=cp.uint8)
     tile = 32
-    grid = ((dim + tile - 1) // tile, N)
     block = (tile,)
-    kernel(grid, block, (x_unit, Pi_T, boundaries, out, N, dim))
+    # One row per grid-y block, and CUDA caps grid y at 65,535: launch in row
+    # chunks (issue #357; 8 KV heads x 8,192 tokens is 65,536 rows).
+    for start in range(0, N, _MAX_GRID_Y):
+        rows = min(_MAX_GRID_Y, N - start)
+        grid = ((dim + tile - 1) // tile, rows)
+        kernel(
+            grid,
+            block,
+            (
+                x_unit[start : start + rows],
+                Pi_T,
+                boundaries,
+                out[start : start + rows],
+                rows,
+                dim,
+            ),
+        )
     return out

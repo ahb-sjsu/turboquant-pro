@@ -332,6 +332,7 @@ except Exception:
 # GPU search functions (lazy import â€” only available with CuPy)
 try:
     from .cuda_search import (
+        GPUADCCorpus,  # noqa: F401
         gpu_adc_search,  # noqa: F401
         gpu_hamming_search,  # noqa: F401
         gpu_l2_search,  # noqa: F401
@@ -339,7 +340,13 @@ try:
     )
 
     __all__.extend(
-        ["gpu_adc_search", "gpu_hamming_search", "gpu_l2_search", "pack_binary"]
+        [
+            "GPUADCCorpus",
+            "gpu_adc_search",
+            "gpu_hamming_search",
+            "gpu_l2_search",
+            "pack_binary",
+        ]
     )
 except Exception:
     pass
