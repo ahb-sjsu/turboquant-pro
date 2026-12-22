@@ -56,18 +56,11 @@ from typing import Any
 import numpy as np
 
 from . import _args
+from ._cupy import cp
 from .codebooks import LEGACY, check_codebook
 from .codebooks import codebook as _codebook_table
 from .frozen_rng import default_rng as _frozen_rng
 from .packed_codes import pack_bits, packed_nbytes, unpack_bits
-
-try:
-    import cupy as cp  # type: ignore[import-untyped]
-
-    _HAS_CUPY = True
-except ImportError:
-    cp = None  # type: ignore[assignment]
-    _HAS_CUPY = False
 
 logger = logging.getLogger(__name__)
 

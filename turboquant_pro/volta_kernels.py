@@ -38,15 +38,9 @@ from __future__ import annotations
 
 import numpy as np
 
+from . import _cupy
+from ._cupy import cp
 from .per_channel_kv import _unpack_indices
-
-try:
-    import cupy as cp  # type: ignore[import-untyped]
-
-    _HAS_CUPY = True
-except ImportError:  # pragma: no cover - exercised on CPU-only hosts
-    cp = None  # type: ignore[assignment]
-    _HAS_CUPY = False
 
 __all__ = [
     "k2_key_scores",
@@ -284,7 +278,7 @@ def _get_code_lut():
 
 def _get_kernel(name, src):
     if name not in _kernels:
-        if not _HAS_CUPY:  # pragma: no cover
+        if not _cupy.available():  # pragma: no cover
             raise RuntimeError("k2 kernels require CuPy on a CUDA device")
         _kernels[name] = cp.RawKernel(src, name)
     return _kernels[name]
@@ -319,7 +313,7 @@ def k2_key_scores(codes, w, bias, grid, out=None):
     if bias.shape != (H,):
         raise ValueError(f"bias must be (H,)=({H},), got {tuple(bias.shape)}")
 
-    if not (_HAS_CUPY and isinstance(codes, cp.ndarray)):
+    if not (_cupy.is_array(codes)):
         return _reference(
             np.asarray(codes), np.asarray(w), np.asarray(bias), np.asarray(grid)
         )
@@ -381,7 +375,7 @@ def k2_key_scores_packed(packed, w, bias, grid, H, S, D, bits, out=None):
     if bias.shape != (H,):
         raise ValueError(f"bias must be (H,)=({H},), got {tuple(bias.shape)}")
 
-    if not (_HAS_CUPY and isinstance(packed, cp.ndarray)):
+    if not (_cupy.is_array(packed)):
         codes = _unpack_ref(packed, H, S, D, bits)
         return _reference(codes, np.asarray(w), np.asarray(bias), np.asarray(grid))
 
@@ -515,7 +509,7 @@ def value_accum(vcodes, wv, cent, out=None, s_chunk=128):
     if wv.shape != (H, S):
         raise ValueError(f"wv must be (H,S)=({H},{S}), got {tuple(wv.shape)}")
 
-    if not (_HAS_CUPY and isinstance(vcodes, cp.ndarray)):
+    if not (_cupy.is_array(vcodes)):
         return np.einsum(
             "hs,hsd->hd", np.asarray(wv), np.asarray(cent)[np.asarray(vcodes)]
         ).astype(np.float32)
@@ -556,7 +550,7 @@ def apply_outlier_csr(scores, row_ptr, cols, deltas, q):
     """
     H, S = scores.shape
     D = q.shape[1]
-    if not (_HAS_CUPY and isinstance(scores, cp.ndarray)):
+    if not (_cupy.is_array(scores)):
         rp = np.asarray(row_ptr)
         rows = np.repeat(np.arange(H * S), np.diff(rp))
         heads = rows // S

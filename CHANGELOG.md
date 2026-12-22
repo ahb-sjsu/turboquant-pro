@@ -190,9 +190,13 @@
   `DeprecationWarning` (use `mode="exact"`), the first entry in a new deprecations table.
   `api-stability.md` gives the current PyPI release and lists the vLLM V1 connector, read operators,
   observer contracts, the control plane, feasibility, STRATA, `tqp query`, console and telemetry as
-  Experimental. The package ships `py.typed`. Still open: CuPy is imported at module level by
-  `core`, `hardware` and `pgvector`, there is no `experimental` namespace, and the console still
-  ships in the core wheel.
+  Experimental. The package ships `py.typed`. Later the same day CuPy went the same way: `core`,
+  `cuda_kernels`, `hardware`, `pgvector` and `volta_kernels` take it from `turboquant_pro._cupy`,
+  which imports it the first time a GPU path reads one of its attributes. Measured on Atlas with
+  torch 2.11, transformers 5.5 and CuPy 13.6 installed: `import turboquant_pro` took 1.08-1.13 s
+  before that change and 0.22-0.32 s after (three runs each, `-X importtime`), and CuPy is no
+  longer loaded. Still open: there is no `experimental` namespace, and the console still ships in
+  the core wheel.
 - **Which version pip installs** (#372, docs). The README, the user guide and `api-stability.md` now say
   that `pip install turboquant-pro` gives 1.9.1, that the 2.0 pre-releases need `--pre`, and that the
   docs follow master. Before, they named 1.8.0, 1.9.0 and 2.0.0a3 as current. Cutting a release from

@@ -34,16 +34,10 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
+from . import _cupy
+from ._cupy import cp
+
 logger = logging.getLogger(__name__)
-
-try:
-    import cupy as cp  # type: ignore[import-untyped]
-
-    _HAS_CUPY = True
-except ImportError:
-    cp = None  # type: ignore[assignment]
-    _HAS_CUPY = False
-
 
 # ------------------------------------------------------------------ #
 # GPU architecture mapping                                             #
@@ -128,7 +122,7 @@ def detect_gpu(device_id: int = 0) -> HardwareInfo:
     Returns :class:`HardwareInfo` with ``available=False`` if no GPU
     is found or CuPy is not installed.
     """
-    if not _HAS_CUPY:
+    if not _cupy.available():
         return HardwareInfo()
 
     try:

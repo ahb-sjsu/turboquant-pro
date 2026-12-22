@@ -141,8 +141,8 @@ only off macOS; `vllm` and `analysis` stay separate); `[dev]` adds the test/lint
 A search that asked for the compiled ADC kernel and ran on the numpy reference warns
 once (`KernelFallbackWarning`, issue #374). `TurboQuantCache`, `TurboQuantFAISS` and the
 GPU search functions load on first use, so `import turboquant_pro` does not import torch,
-transformers or FAISS (issue #375). `core`, `hardware` and `pgvector` still import CuPy at
-module level where it is installed; that is open.
+transformers or FAISS (issue #375). CuPy, too, is imported by the first GPU path that runs,
+not by `import turboquant_pro`.
 
 **Plugin status.** The promotion condition — a genuine *out-of-tree* plugin that ships and
 passes conformance — is **met**: [`tqp-reference-plugin`](https://github.com/ahb-sjsu/tqp-reference-plugin)

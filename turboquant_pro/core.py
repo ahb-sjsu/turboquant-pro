@@ -52,6 +52,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from . import _cupy
+from ._cupy import cp
 from .codebooks import LEGACY, check_codebook
 from .codebooks import codebook as _codebook_table
 from .cuda_kernels import (
@@ -63,14 +65,6 @@ from .cuda_kernels import (
 from .packed_codes import pack_bits, unpack_bits
 
 logger = logging.getLogger(__name__)
-
-try:
-    import cupy as cp  # type: ignore[import-untyped]
-
-    _HAS_CUPY = True
-except ImportError:
-    cp = None  # type: ignore[assignment]
-    _HAS_CUPY = False
 
 
 # Bit widths the packers (CPU stream packer and the CUDA kernels) support.
@@ -297,7 +291,8 @@ class TurboQuantKV:
         # Decide backend -------------------------------------------------
         self._gpu = use_gpu and cuda_device_available()
         self._device_id = device_id
-        self._xp: object = cp if self._gpu else np  # type: ignore[assignment]
+        # The real module, not the lazy stand-in: callers compare ``xp is cupy``.
+        self._xp: object = _cupy.get() if self._gpu else np
 
         logger.info(
             "TurboQuantKV: head_dim=%d, n_heads=%d, bits=%d "
@@ -348,7 +343,7 @@ class TurboQuantKV:
             # QR matrix would need O(d^2) memory.
             if self._gpu:
                 with cp.cuda.Device(device_id):
-                    self._hadamard = _TwoWindowHadamard(head_dim, rng, cp)
+                    self._hadamard = _TwoWindowHadamard(head_dim, rng, _cupy.get())
             else:
                 self._hadamard = _TwoWindowHadamard(head_dim, rng, np)
             self._structured = True
@@ -374,14 +369,14 @@ class TurboQuantKV:
         """Apply random rotation along the last axis (head_dim)."""
         if self._structured:
             return self._hadamard.rotate(x)
-        xp = cp if self._gpu else np
+        xp = _cupy.get() if self._gpu else np
         return xp.einsum("...d,de->...e", x, self._Pi_T)
 
     def _unrotate(self, y: np.ndarray) -> np.ndarray:
         """Inverse rotation along the last axis."""
         if self._structured:
             return self._hadamard.unrotate(y)
-        xp = cp if self._gpu else np
+        xp = _cupy.get() if self._gpu else np
         return xp.einsum("...d,de->...e", y, self._Pi)
 
     # ------------------------------------------------------------------ #
@@ -455,7 +450,7 @@ class TurboQuantKV:
     ) -> np.ndarray:
         """GPU bit-packing using CuPy RawKernels."""
         bits = bits if bits is not None else self.bits
-        xp = cp
+        xp = _cupy.get()
         flat = indices.ravel()
         n = len(flat)
 
@@ -503,7 +498,7 @@ class TurboQuantKV:
     ) -> np.ndarray:
         """GPU bit-unpacking using CuPy RawKernels."""
         bits = bits if bits is not None else self.bits
-        xp = cp
+        xp = _cupy.get()
 
         if bits == 2:
             groups = len(packed)
@@ -571,7 +566,7 @@ class TurboQuantKV:
         centroids, boundaries = self._codebooks[bits]
 
         original_dtype = tensor.dtype
-        xp = cp if self._gpu else np
+        xp = _cupy.get() if self._gpu else np
 
         # Move to compute device
         x = self._to_device(tensor.astype(np.float32))
@@ -637,7 +632,7 @@ class TurboQuantKV:
         Returns:
             Reconstructed tensor of shape (B, H, S, D) in float32.
         """
-        xp = cp if self._gpu else np
+        xp = _cupy.get() if self._gpu else np
         bits = compressed.bits
         centroids, _boundaries = self._codebooks[bits]
 

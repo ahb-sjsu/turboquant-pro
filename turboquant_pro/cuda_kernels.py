@@ -18,13 +18,8 @@ from __future__ import annotations
 
 import functools
 
-try:
-    import cupy as cp  # type: ignore[import-untyped]
-
-    _HAS_CUPY = True
-except ImportError:
-    cp = None  # type: ignore[assignment]
-    _HAS_CUPY = False
+from . import _cupy
+from ._cupy import cp
 
 
 @functools.lru_cache(maxsize=1)
@@ -35,7 +30,7 @@ def cuda_device_available() -> bool:
     visible device (no GPU, or ``CUDA_VISIBLE_DEVICES=""``), taking the GPU path
     fails with ``cudaErrorNoDevice`` instead of falling back to NumPy.
     """
-    if not _HAS_CUPY:
+    if not _cupy.available():
         return False
     try:
         return cp.cuda.runtime.getDeviceCount() > 0
@@ -502,7 +497,7 @@ def get_gpu_kernel(name: str) -> object:
     """
     if name in _gpu_kernels:
         return _gpu_kernels[name]
-    if not _HAS_CUPY:
+    if not _cupy.available():
         raise RuntimeError("CuPy not available for GPU kernels")
     src, func_name = _KERNEL_SOURCES[name]
     kernel = cp.RawKernel(src, func_name)
@@ -539,7 +534,7 @@ def gpu_batch_quantize(
     Returns:
         uint8 array with the same shape as *x_rotated*.
     """
-    if not _HAS_CUPY:
+    if not _cupy.available():
         raise RuntimeError("CuPy not available for GPU kernels")
     kernel = get_gpu_kernel(_QUANTIZE_KERNEL_NAMES[bits])
     flat = x_rotated.ravel().astype(cp.float32, copy=False)
@@ -580,7 +575,7 @@ def gpu_batch_rotate_quantize(
     Returns:
         uint8 array of shape ``(N, dim)``.
     """
-    if not _HAS_CUPY:
+    if not _cupy.available():
         raise RuntimeError("CuPy not available for GPU kernels")
     kernel = get_gpu_kernel(_FUSED_KERNEL_NAMES[bits])
     N, dim = x_unit.shape

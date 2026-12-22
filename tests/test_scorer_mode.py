@@ -187,16 +187,16 @@ def test_the_ivf_fast_scan_names_the_kernel():
 
 
 def test_importing_the_package_does_not_load_the_optional_integrations():
-    """Issue #375: hf_cache (torch + transformers), faiss_index and cuda_search
-    load on first use, so `import turboquant_pro` and every `tqp` command stop
-    paying for them."""
+    """Issue #375: hf_cache (torch + transformers), faiss_index, cuda_search and
+    CuPy load on first use, so `import turboquant_pro` and every `tqp` command
+    stop paying for them."""
     import subprocess
     import sys
 
     code = (
         "import sys, turboquant_pro as t;"
         "mods = ('turboquant_pro.hf_cache', 'turboquant_pro.faiss_index',"
-        " 'turboquant_pro.cuda_search', 'torch', 'transformers');"
+        " 'turboquant_pro.cuda_search', 'torch', 'transformers', 'cupy');"
         "print([m for m in mods if m in sys.modules]);"
         "print('TurboQuantCache' in dir(t))"
     )
@@ -204,6 +204,36 @@ def test_importing_the_package_does_not_load_the_optional_integrations():
         [sys.executable, "-c", code], capture_output=True, text=True, check=True
     ).stdout.split("\n")
     assert out[0] == "[]" and out[1] == "True"
+
+
+def test_cupy_is_imported_by_the_first_gpu_use_and_only_then(monkeypatch):
+    """The stand-in for CuPy imports nothing until an attribute is read, tells a
+    CuPy array without importing CuPy, and names the extra when CuPy is absent."""
+    import sys
+    import types
+
+    from turboquant_pro import _cupy
+
+    fake = types.ModuleType("cupy")
+
+    class ndarray:  # noqa: N801 - CuPy's name
+        pass
+
+    fake.ndarray = ndarray
+    fake.float32 = "float32"
+    monkeypatch.setattr(_cupy, "_module", _cupy._UNSET)
+    monkeypatch.delitem(sys.modules, "cupy", raising=False)
+    assert not _cupy.is_array(ndarray())  # no cupy loaded: nothing is a cupy array
+    assert _cupy._module is _cupy._UNSET  # and is_array imported nothing
+
+    monkeypatch.setitem(sys.modules, "cupy", fake)
+    assert _cupy.cp.float32 == "float32"  # first read imports it
+    assert _cupy.available() and _cupy.is_array(ndarray())
+
+    monkeypatch.setattr(_cupy, "_module", None)  # CuPy not installed
+    assert not _cupy.available()
+    with pytest.raises(ImportError, match=r"turboquant-pro\[gpu\]"):
+        _cupy.cp.asarray([1.0])
 
 
 def test_a_lazy_name_whose_import_fails_is_an_attribute_error(monkeypatch):
