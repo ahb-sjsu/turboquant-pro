@@ -308,19 +308,20 @@ def evaluate_config(
 
 
 def find_pareto_optimal(results: list[TuneResult]) -> list[TuneResult]:
-    """Mark Pareto-optimal configs (best recall for compression level)."""
-    # Sort by compression ratio ascending
-    sorted_results = sorted(results, key=lambda r: r.compression_ratio)
-
+    """Mark and return the Pareto-optimal configs: those no other config beats
+    on recall without compressing less. Walked from the most compressed down, a
+    config is kept only if its recall exceeds that of every config compressing
+    at least as much (issue #376: the walk ran the other way and kept configs
+    that a smaller, better one dominated). Returned in ascending compression."""
+    order = sorted(results, key=lambda r: (-r.compression_ratio, -r.recall_at_k))
     pareto = []
     best_recall = -1.0
-    for r in sorted_results:
-        if r.recall_at_k > best_recall:
-            r.pareto_optimal = True
+    for r in order:
+        r.pareto_optimal = r.recall_at_k > best_recall
+        if r.pareto_optimal:
             pareto.append(r)
             best_recall = r.recall_at_k
-
-    return pareto
+    return pareto[::-1]
 
 
 def recommend(

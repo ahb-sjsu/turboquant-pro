@@ -28,6 +28,8 @@ The latest **published** pre-release is **2.0.0a3** (scan kernel v3, bit widths 
 
 ## Installation
 
+**Which version you get.** `pip install turboquant-pro` installs **1.9.1**, the newest stable release: pip skips the 2.0.0 pre-releases unless asked. This README describes master, which is ahead of 2.0.0a3; some examples below (`with_spectrum_quantizer`, `mode="exact"`) do not exist in 1.9.1 ([#372](https://github.com/ahb-sjsu/turboquant-pro/issues/372)). For the latest pre-release use `pip install --pre turboquant-pro`; for master, `pip install git+https://github.com/ahb-sjsu/turboquant-pro`.
+
 ```bash
 pip install turboquant-pro          # core (numpy only) + the `tqp` CLI
 pip install turboquant-pro[torch]   # + operator tracer (`tqp trace`)
@@ -36,7 +38,8 @@ python -m turboquant_pro._adc       #   (Linux g++ + OpenMP; no wheel ships it y
 pip install turboquant-pro[gpu]     # + CuPy CUDA 12.x
 pip install turboquant-pro[analysis]  # + readscope + the tqp-readscope bridge
                                     #   (blind read-operator measurement)
-pip install turboquant-pro[all]     # everything (pgvector, FAISS, NATS, …)
+pip install turboquant-pro[hf]      # + torch, transformers, accelerate (TurboQuantCache)
+pip install turboquant-pro[all]     # everything that installs on every OS (see pyproject)
 ```
 
 ## 30-second embedding compression

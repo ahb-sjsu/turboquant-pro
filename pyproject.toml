@@ -66,7 +66,7 @@ hf = ["torch>=2.0", "transformers", "accelerate"]
 # `tqp console`: process readings (psutil) and the vector window (matplotlib).
 console = ["psutil", "matplotlib"]
 redis = ["redis"]
-dev = ["pytest>=7.0", "pytest-cov>=4.0", "black==26.1.0", "ruff==0.14.8", "pybind11>=2.10", "pyyaml>=6", "jsonschema>=4.0"]
+dev = ["pytest>=7.0", "pytest-cov>=4.0", "hypothesis>=6", "black==26.1.0", "ruff==0.14.8", "pybind11>=2.10", "pyyaml>=6", "jsonschema>=4.0"]
 # Everything that installs on Linux, Windows and macOS alike: CuPy is skipped on
 # macOS (no CUDA wheels), and vllm (Linux + CUDA only) and the analysis stack
 # stay their own extras.

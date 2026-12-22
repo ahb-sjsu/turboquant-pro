@@ -8,8 +8,10 @@ be removed without notice, may require optional dependencies or specific hardwar
 
 > **Release note.** The `tqp` CLI and the certification platform (`tqp
 > certify`/`verify`, the `tqp index` lifecycle, the plugin registry) ship in
-> **1.8.0**; **1.9.0** is the current PyPI release — `pip install turboquant-pro`
-> includes them. The tiers below describe the underlying APIs.
+> **1.8.0**. `pip install turboquant-pro` installs **1.9.1**, the newest stable
+> release (checked 2026-12-21); 2.0.0a1 to a3 are pre-releases, which pip installs
+> only with `--pre`. This page and the README describe master, which is ahead of
+> both (issue #372). The tiers below describe the underlying APIs.
 
 ## Stable
 - **`PCAMatryoshka`** — PCA-reordered dimension reduction.
@@ -86,6 +88,33 @@ be removed without notice, may require optional dependencies or specific hardwar
 - **Model-weight compressor** — weight pruning/quantization path.
 - **PostgreSQL extension** (`pgext/`) — server-side compressed search.
 - **NATS transport** — compressed-artifact messaging.
+- **vLLM V1 KV connector** (`connectors.vllm_v1.TurboQuantKVConnector`) — the
+  `KVConnectorBase_V1` integration; follows vLLM's connector API, which itself moves.
+- **Read-operator registry** (`read_operators`, `read_operator_conformance`) and
+  **observer contracts** (`observer`) — who reads the data and how; the extension
+  point symmetric with the quantizer plugins.
+- **Quantization control plane** (`planner`, `QuantizationControlPlane`) and
+  **feasibility** (`feasibility`) — which codec for which consumer, and whether the
+  guarantee is attainable at all.
+- **STRATA** (`strata`, `strata_ops`, `strata_remedies`) — stratified measurement;
+  Phase 1 of `docs/STRATA_RFC.md`.
+- **`tqp query`** (`query`) — the SQL-ish ANALYZE / EXPLAIN / SELECT interface over
+  TQE indexes; the catalog format is versioned (`schema_version`) but young.
+- **Console and telemetry** (`console`, `telemetry`, `tqp console`) — the local
+  instrument panel and its metric contract; the JSON schemas are versioned, the
+  panel is not an API.
+
+Anything importable from `turboquant_pro` that this page does not name is
+Experimental.
+
+## Deprecations
+Stable APIs change only through a deprecation: the old spelling keeps working,
+warns with `DeprecationWarning`, and is removed no earlier than the next major
+version.
+
+| Deprecated | Use instead | Since |
+|---|---|---|
+| `TQEIndex.search(..., exact=True)` | `mode="exact"` | 2.0 (master, 2026-12-21) |
 
 ## Optional dependencies
 Core embedding + KV-cache functionality is **NumPy-only** — none of the extras below are
@@ -101,10 +130,19 @@ required for it. Each extra is lazily imported, only when the feature that needs
 | `fast` | `pybind11` — build the AVX2 ADC kernel (numpy fallback otherwise) | Beta |
 | `torch` | `torch` — cross-device backend adapter (`backend.py`) + operator tracer (`operator_trace.py`) | Beta / Experimental |
 | `yaml` | `pyyaml` — `tqp replay` reads `claims.yaml` | Beta |
+| `hf` | `torch`, `transformers`, `accelerate` — `TurboQuantCache`, the weight plan encoder | Beta / Experimental |
+| `console` | `psutil`, `matplotlib` — `tqp console` readings and vector window | Experimental |
+| `redis` | `redis` — `RedisCacheBackend` | Beta |
+| `duckdb` | `duckdb`, `pyarrow` — DuckDB integration | Experimental |
+| `analysis` | `readscope`, `tqp-readscope` — the read-operator instrument | Experimental |
 
-`pip install turboquant-pro[all]` pulls every runtime extra; `[dev]` adds the test/lint stack.
-Missing optional fast kernels are surfaced explicitly rather than silently falling back
-(tracked in `reviews/REVIEW_RESPONSE_1.md`).
+`pip install turboquant-pro[all]` pulls the runtime extras that install everywhere (CuPy
+only off macOS; `vllm` and `analysis` stay separate); `[dev]` adds the test/lint stack.
+A search that asked for the compiled ADC kernel and ran on the numpy reference warns
+once (`KernelFallbackWarning`, issue #374). `TurboQuantCache`, `TurboQuantFAISS` and the
+GPU search functions load on first use, so `import turboquant_pro` does not import torch,
+transformers or FAISS (issue #375). `core`, `hardware` and `pgvector` still import CuPy at
+module level where it is installed; that is open.
 
 **Plugin status.** The promotion condition — a genuine *out-of-tree* plugin that ships and
 passes conformance — is **met**: [`tqp-reference-plugin`](https://github.com/ahb-sjsu/tqp-reference-plugin)

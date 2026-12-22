@@ -13,6 +13,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from turboquant_pro import _entry_points
 from turboquant_pro import consumers as cm
 from turboquant_pro.consumers import (
     AttentionScoreConsumer,
@@ -146,7 +147,7 @@ class TestEntryPoints:
                 return self._loader()
 
         monkeypatch.setattr(
-            cm.metadata,
+            _entry_points.metadata,
             "entry_points",
             lambda group=None: [_EP(n, ld) for n, ld in entries],
         )
@@ -187,7 +188,7 @@ class TestEntryPoints:
         def boom(group=None):
             raise RuntimeError("importlib.metadata is unhappy")
 
-        monkeypatch.setattr(cm.metadata, "entry_points", boom)
+        monkeypatch.setattr(_entry_points.metadata, "entry_points", boom)
         cm._ENTRY_POINTS_LOADED = False
         assert cm.load_entry_point_consumers(force=True) == []
 

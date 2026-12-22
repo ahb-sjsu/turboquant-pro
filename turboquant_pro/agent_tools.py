@@ -39,9 +39,11 @@ corpus while keeping 0.99 recall?".
 
 from __future__ import annotations
 
+import inspect
+
 import numpy as np
 
-from .a2_probe import recommend_key_quantizer
+from .a2_probe import probe_quotient
 from .auto_compress import auto_compress
 from .rank_certificate import certificate_from_embeddings
 
@@ -289,8 +291,11 @@ def recommend_kv_key_quantizer(
         >>> rec["recommendation"]  # doctest: +SKIP
     """
     keys = np.asarray(keys)
-    res = recommend_key_quantizer(
+    # The probe runs on the consumer the caller declared; it used to run on
+    # attention logits whatever ``consumer`` said (issue #376).
+    res = probe_quotient(
         keys,
+        consumer=consumer,
         queries=queries,
         bits=bits,
         seed=seed,
@@ -314,10 +319,14 @@ def list_tools() -> list[dict]:
     Kept in sync with the functions above; ``examples/agentic/tool_manifest.json``
     is generated from this.
     """
-    corpus = {
-        "type": "array",
-        "description": "2-D array of embeddings, shape (n, dim).",
-    }
+
+    def default(fn, name):
+        # Taken from the signature so a schema cannot drift from the function.
+        return inspect.signature(fn).parameters[name].default
+
+    def array(description):
+        return {"type": "array", "description": description}
+
     return [
         {
             "name": "best_compression_at_recall",
@@ -328,10 +337,23 @@ def list_tools() -> list[dict]:
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "embeddings": corpus,
-                    "k": {"type": "integer", "default": 10},
-                    "min_recall": {"type": "number", "default": 0.99},
-                    "sample_size": {"type": "integer", "default": 200},
+                    "embeddings": array("2-D array of embeddings, shape (n, dim)."),
+                    "k": {
+                        "type": "integer",
+                        "default": default(best_compression_at_recall, "k"),
+                        "description": "Retrieval cut-off (top-k neighbours).",
+                    },
+                    "min_recall": {
+                        "type": "number",
+                        "default": default(best_compression_at_recall, "min_recall"),
+                        "description": "Recall threshold in [0, 1] to hold.",
+                    },
+                    "sample_size": {
+                        "type": "integer",
+                        "default": default(best_compression_at_recall, "sample_size"),
+                        "description": "Rows held out of the PCA fit to measure "
+                        "recall on.",
+                    },
                 },
                 "required": ["embeddings"],
             },
@@ -346,10 +368,19 @@ def list_tools() -> list[dict]:
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "original": corpus,
-                    "reconstructed": corpus,
-                    "metric": {"type": "string", "default": "cosine"},
-                    "n_anchors": {"type": "integer", "default": 200},
+                    "original": array("Reference vectors (n, dim)."),
+                    "reconstructed": array("Decompressed vectors (n, dim)."),
+                    "metric": {
+                        "type": "string",
+                        "enum": ["cosine", "l2"],
+                        "default": default(certify_ranking, "metric"),
+                        "description": "Ranking metric to certify.",
+                    },
+                    "n_anchors": {
+                        "type": "integer",
+                        "default": default(certify_ranking, "n_anchors"),
+                        "description": "Anchor points used to estimate distortion.",
+                    },
                 },
                 "required": ["original", "reconstructed"],
             },
@@ -363,9 +394,18 @@ def list_tools() -> list[dict]:
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "keys": corpus,
-                    "consumer": {"type": "string", "default": "attention_logits"},
-                    "bits": {"type": "integer", "default": 4},
+                    "keys": array("Attention-key sample (n, dim)."),
+                    "consumer": {
+                        "type": "string",
+                        "enum": ["attention_logits", "cosine", "l2"],
+                        "default": default(recommend_kv_key_quantizer, "consumer"),
+                        "description": "Downstream metric the probe ranks by.",
+                    },
+                    "bits": {
+                        "type": "integer",
+                        "default": default(recommend_kv_key_quantizer, "bits"),
+                        "description": "Probe bit budget per dimension.",
+                    },
                 },
                 "required": ["keys"],
             },

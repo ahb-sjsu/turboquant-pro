@@ -309,45 +309,49 @@ __all__ = [
     "list_modality_presets",
 ]
 
-# HuggingFace `transformers` drop-in KV cache (lazy import â€” only with transformers)
-try:
-    from .hf_cache import (  # noqa: F401
-        TurboQuantCache,
-        TurboQuantLayer,
-        enable_turboquant_cache,
-    )
+# Optional integrations load on first use, not at ``import turboquant_pro``:
+# importing hf_cache pulls in torch and transformers (5.2 of the 6.0 s the
+# package took to import where they are installed, issue #375), and faiss_index
+# and cuda_search need FAISS and CuPy. An integration whose dependency is
+# missing raises an AttributeError naming the failed import when the name is
+# used, instead of being hidden by a blanket ``except``. They are not in
+# ``__all__``, so a star import does not load them.
+_LAZY = {
+    "TurboQuantCache": "hf_cache",
+    "TurboQuantLayer": "hf_cache",
+    "enable_turboquant_cache": "hf_cache",
+    "TurboQuantFAISS": "faiss_index",
+    "GPUADCCorpus": "cuda_search",
+    "gpu_adc_search": "cuda_search",
+    "gpu_hamming_search": "cuda_search",
+    "gpu_l2_search": "cuda_search",
+    "pack_binary": "cuda_search",
+}
 
-    __all__.extend(["TurboQuantCache", "TurboQuantLayer", "enable_turboquant_cache"])
-except Exception:
-    pass
 
-# FAISS integration (lazy import â€” only available with faiss)
-try:
-    from .faiss_index import TurboQuantFAISS  # noqa: F401
+def __getattr__(name: str):
+    module = _LAZY.get(name)
+    if module is None:
+        raise AttributeError(f"module 'turboquant_pro' has no attribute {name!r}")
+    import importlib
 
-    __all__.append("TurboQuantFAISS")
-except Exception:
-    pass
+    try:
+        mod = importlib.import_module(f".{module}", __name__)
+    except ImportError as e:
+        # AttributeError, as when the name was simply absent before, so that
+        # hasattr() and tools that walk dir() (pydoc, IDEs, Sphinx) still work;
+        # the message and the chained error say what is missing.
+        raise AttributeError(
+            f"turboquant_pro.{name} is unavailable: importing "
+            f"turboquant_pro.{module} failed ({e})"
+        ) from e
+    value = getattr(mod, name)
+    globals()[name] = value  # later lookups skip __getattr__
+    return value
 
-# GPU search functions (lazy import â€” only available with CuPy)
-try:
-    from .cuda_search import (
-        GPUADCCorpus,  # noqa: F401
-        gpu_adc_search,  # noqa: F401
-        gpu_hamming_search,  # noqa: F401
-        gpu_l2_search,  # noqa: F401
-        pack_binary,  # noqa: F401
-    )
 
-    __all__.extend(
-        [
-            "GPUADCCorpus",
-            "gpu_adc_search",
-            "gpu_hamming_search",
-            "gpu_l2_search",
-            "pack_binary",
-        ]
-    )
-except Exception:
-    pass
+def __dir__():
+    return sorted(set(globals()) | set(_LAZY))
+
+
 __version__ = "2.0.0a3"

@@ -48,10 +48,11 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from importlib import metadata
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
+
+from . import _entry_points
 
 logger = logging.getLogger(__name__)
 
@@ -203,7 +204,7 @@ def load_entry_point_plugins(*, force: bool = False) -> list[str]:
     _ENTRY_POINTS_LOADED = True
     new: list[str] = []
     try:
-        eps = metadata.entry_points(group=ENTRY_POINT_GROUP)
+        eps = _entry_points.select(ENTRY_POINT_GROUP)
     except Exception:  # pragma: no cover - importlib.metadata quirks
         logger.exception("entry-point discovery failed")
         return new

@@ -52,11 +52,11 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from importlib import metadata
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
+from . import _entry_points
 from .metrics import exact_scores
 from .plugins import (
     TARGET_EMBEDDING,
@@ -211,7 +211,7 @@ def load_entry_point_consumers(*, force: bool = False) -> list:
     _ENTRY_POINTS_LOADED = True
     new = []
     try:
-        eps = metadata.entry_points(group=ENTRY_POINT_GROUP)
+        eps = _entry_points.select(ENTRY_POINT_GROUP)
     except Exception:  # pragma: no cover - importlib.metadata quirks
         logger.exception("consumer entry-point discovery failed")
         return new

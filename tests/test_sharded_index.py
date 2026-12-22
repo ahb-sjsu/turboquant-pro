@@ -8,7 +8,6 @@ multi-shard index recovers the true neighbours (shared basis -> comparable score
 from __future__ import annotations
 
 import os
-import sys
 
 import numpy as np
 import pytest
@@ -154,13 +153,6 @@ def test_sharded_ivf_matches_fullscan_and_is_selective(tmp_path):
     assert all(i in few[i] for i in range(len(q)))
 
 
-@pytest.mark.xfail(
-    sys.platform == "win32",
-    reason="Windows raises OSError [Errno 22] rewriting the .npy sidecars during "
-    "the resume re-assign path (memmap/AV file-churn artifact); passes on POSIX/CI. "
-    "Not strict, so a Windows run that does succeed is not flagged.",
-    strict=False,
-)
 def test_ivf_resume_reassigns_only_missing_shards_and_matches(tmp_path):
     """``build_ivf(resume=True)`` rebuilds only the shards whose posting-list sidecars
     are missing (a preempted assignment) and leaves an index identical to a full
@@ -178,6 +170,7 @@ def test_ivf_resume_reassigns_only_missing_shards_and_matches(tmp_path):
     )  # full reference build (6 shards)
     q = corpus[:60]
     ref, _ = sh.search(q, k=10, nprobe=16)
+    sh.close()  # the preempted worker is gone; Windows cannot replace mapped files
 
     # Simulate a preemption: drop two shards' posting-list sidecars so a resume must
     # re-assign exactly those two and skip the four already staged on disk.
@@ -237,13 +230,6 @@ def test_ivf_resume_rejects_torn_sidecars_and_reassigns(tmp_path):
         assert f.read() == pristine_off, "empty .off was not re-assigned"
 
 
-@pytest.mark.xfail(
-    sys.platform == "win32",
-    reason="Windows raises OSError [Errno 22] rewriting the .npy sidecars during "
-    "the resume-delete path (memmap/AV file-churn artifact); passes on POSIX/CI. "
-    "Not strict, so a Windows run that does succeed is not flagged.",
-    strict=False,
-)
 def test_ivf_resume_rejects_torn_radius_checkpoint(tmp_path):
     """The per-cell radius accumulator checkpoint is coupled to the posting-list
     sidecars: the resume loop skips intact shards, whose radius contributions then
@@ -259,6 +245,7 @@ def test_ivf_resume_rejects_torn_radius_checkpoint(tmp_path):
     sh.build_ivf(nlist=64)
     q = corpus[:60]
     ref, _ = sh.search(q, k=10, nprobe=16)
+    sh.close()  # the preempted worker is gone; Windows cannot replace mapped files
     ref_radius = np.load(os.path.join(d, "coarse_radius.npy"))
 
     # Plant a torn (zero-byte) checkpoint beside a full set of intact sidecars --
@@ -646,3 +633,57 @@ def test_ivf_source_routing_exact_and_skips_shards(tmp_path):
     assert sh._last_shards_scanned < sh.n_shards
     reopened.search(corpus[:20], k=5, nprobe=2)
     assert reopened._last_shards_scanned == reopened.n_shards
+
+
+def test_rebuilding_ivf_in_place_routes_by_the_new_table(tmp_path):
+    """Issue #376: build_ivf on an index that had already searched kept its
+    memory-mapped routing table from the previous build. On Windows that map
+    blocks replacing the file; on any OS the index went on routing by the old
+    table. A rebuild in place must search like a freshly opened index."""
+    import os
+
+    corpus = _corpus(3000)
+    d = str(tmp_path / "s")
+    sh = ShardedIndex.create(corpus, d, shard_size=500, output_dim=32, bits=4)
+    sh.build_ivf(nlist=16)
+    q = corpus[:60]
+    sh.search(q, k=10, nprobe=4)  # caches the 16-cell routing table
+    sh.build_ivf(nlist=64)
+    got, _ = sh.search(q, k=10, nprobe=8)
+    sh.close()
+    fresh = ShardedIndex.open(os.path.join(d, "manifest.json"))
+    want, _ = fresh.search(q, k=10, nprobe=8)
+    fresh.close()
+    np.testing.assert_array_equal(got, want)
+
+
+def test_ivf_search_skips_rows_deleted_from_a_shard(tmp_path):
+    """Issue #380: the sharded IVF scan read the posting lists and never the
+    shards' tombstones, so a row deleted from a shard kept coming back; the
+    flat path skipped it."""
+    import os
+
+    from turboquant_pro.index import TQEIndex
+
+    corpus = _corpus(3000)
+    d = str(tmp_path / "s")
+    sh = ShardedIndex.create(corpus, d, shard_size=500, output_dim=32, bits=4)
+    sh.build_ivf(nlist=32)
+    q = corpus[:40]
+    before, _ = sh.search(q, k=10, nprobe=32)
+    sh.close()
+    # delete every row the first shard contributed to these results
+    shard_path = os.path.join(d, sh._shards[0].path)
+    shard = TQEIndex.open(shard_path)
+    victims = np.intersect1d(before.ravel(), np.asarray(shard._ids))
+    assert len(victims) > 0
+    shard.delete(victims)
+    shard.save(shard_path)
+    del shard
+
+    sh2 = ShardedIndex.open(os.path.join(d, "manifest.json"))
+    after_ivf, _ = sh2.search(q, k=10, nprobe=32)
+    after_flat, _ = sh2.search(q, k=10)
+    sh2.close()
+    assert not np.isin(after_ivf, victims).any()
+    assert not np.isin(after_flat, victims).any()

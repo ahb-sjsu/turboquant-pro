@@ -10,12 +10,29 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "embeddings": {"type": "array", "description": "2-D array of embeddings, shape (n, dim). Pass a .npy path for large corpora."},
-          "k": {"type": "integer", "default": 10, "description": "Retrieval cut-off (top-k neighbours)."},
-          "min_recall": {"type": "number", "default": 0.99, "description": "Recall threshold in [0, 1] to hold."},
-          "sample_size": {"type": "integer", "default": 200, "description": "Random subsample used to measure quality."}
+          "embeddings": {
+            "type": "array",
+            "description": "2-D array of embeddings, shape (n, dim)."
+          },
+          "k": {
+            "type": "integer",
+            "default": 10,
+            "description": "Retrieval cut-off (top-k neighbours)."
+          },
+          "min_recall": {
+            "type": "number",
+            "default": 0.99,
+            "description": "Recall threshold in [0, 1] to hold."
+          },
+          "sample_size": {
+            "type": "integer",
+            "default": 1000,
+            "description": "Rows held out of the PCA fit to measure recall on."
+          }
         },
-        "required": ["embeddings"]
+        "required": [
+          "embeddings"
+        ]
       }
     },
     {
@@ -24,25 +41,64 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "original": {"type": "array", "description": "Reference vectors (n, dim)."},
-          "reconstructed": {"type": "array", "description": "Decompressed vectors (n, dim)."},
-          "metric": {"type": "string", "default": "cosine", "description": "Ranking metric to certify: cosine or l2."},
-          "n_anchors": {"type": "integer", "default": 200}
+          "original": {
+            "type": "array",
+            "description": "Reference vectors (n, dim)."
+          },
+          "reconstructed": {
+            "type": "array",
+            "description": "Decompressed vectors (n, dim)."
+          },
+          "metric": {
+            "type": "string",
+            "enum": [
+              "cosine",
+              "l2"
+            ],
+            "default": "cosine",
+            "description": "Ranking metric to certify."
+          },
+          "n_anchors": {
+            "type": "integer",
+            "default": 200,
+            "description": "Anchor points used to estimate distortion."
+          }
         },
-        "required": ["original", "reconstructed"]
+        "required": [
+          "original",
+          "reconstructed"
+        ]
       }
     },
     {
       "name": "recommend_kv_key_quantizer",
-      "description": "Run the (A2) probe to recommend polar vs. per-channel quantization for LLM attention keys, evaluated against the declared consumer metric.",
+      "description": "Run the (A2) probe to recommend polar vs. per-channel quantization for LLM attention keys, by consumer metric.",
       "parameters": {
         "type": "object",
         "properties": {
-          "keys": {"type": "array", "description": "Attention-key sample (n, dim)."},
-          "consumer": {"type": "string", "default": "attention_logits", "description": "Downstream metric to preserve: attention_logits, cosine, or l2."},
-          "bits": {"type": "integer", "default": 4}
+          "keys": {
+            "type": "array",
+            "description": "Attention-key sample (n, dim)."
+          },
+          "consumer": {
+            "type": "string",
+            "enum": [
+              "attention_logits",
+              "cosine",
+              "l2"
+            ],
+            "default": "attention_logits",
+            "description": "Downstream metric the probe ranks by."
+          },
+          "bits": {
+            "type": "integer",
+            "default": 4,
+            "description": "Probe bit budget per dimension."
+          }
         },
-        "required": ["keys"]
+        "required": [
+          "keys"
+        ]
       }
     }
   ]

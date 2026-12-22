@@ -162,6 +162,45 @@
   New extras: `[hf]` (torch, transformers, accelerate), `[console]` (psutil, matplotlib) and `[redis]`.
   `[all]` skips CuPy on macOS and adds duckdb, pyarrow, transformers, accelerate, psutil, matplotlib
   and redis. Optional-dependency errors name the extra to install.
+- **CI on Windows and macOS, and the gaps it was hiding** (#376). A new lane runs the numpy-only
+  suite on Windows and macOS, and the main matrix adds Python 3.13. Two sharded-index tests were
+  xfailed on Windows. Behind them was a real bug: `build_ivf` kept the memory-mapped routing table
+  of the previous build. Windows refuses to replace a mapped file, and on every OS an index rebuilt
+  in place went on routing by the old table: an `IndexError`, or probes sent to the wrong shards.
+  `build_ivf` and `close()` now release it, and the xfails are gone. Plugin, consumer and
+  read-operator discovery called `entry_points(group=...)`, which Python 3.9 lacks. The
+  `TypeError` was swallowed, so 3.9 found no plugins. Discovery now uses the 3.9 form there.
+  `recommend_kv_key_quantizer` ran the probe on attention logits whatever `consumer` it was
+  given, while its verdict named that consumer. It now runs on the declared one. The autotune
+  Pareto front was walked from the least compressed config. It kept configs that another
+  config beat on both compression and recall. `list_tools()` takes its defaults from the
+  function signatures: the advertised `sample_size` default was 200 against the real 1000, and
+  the shipped manifest offered a `.npy` path the function cannot take. The manifest is
+  regenerated. New tests cover the agent tools, autotune and the `turboquant-pro` console
+  script, and add Hypothesis properties for the bit-stream, row and block layouts and the exact
+  search contract (`hypothesis` joins `[dev]`). The `plan embeddings` test now requires the
+  exit code to match the plan's verdict.
+- **Import cost and API surface** (#375, in part). `TurboQuantCache`, `TurboQuantFAISS` and the GPU
+  search functions now load on first use. Importing `hf_cache` brought in torch and transformers,
+  5.2 of the 6.0 s `import turboquant_pro` took where they are installed (measured with
+  `-X importtime`). Every `tqp` command paid it. With torch, transformers and CuPy installed, the
+  import now takes 1.05 s instead of 5.2 s. An integration that cannot import raises an
+  `AttributeError` chained from the `ImportError` when its name is used, instead of the name being
+  silently absent, and they leave `__all__`. `TQEIndex.search(exact=True)` warns
+  `DeprecationWarning` (use `mode="exact"`), the first entry in a new deprecations table.
+  `api-stability.md` gives the current PyPI release and lists the vLLM V1 connector, read operators,
+  observer contracts, the control plane, feasibility, STRATA, `tqp query`, console and telemetry as
+  Experimental. The package ships `py.typed`. Still open: CuPy is imported at module level by
+  `core`, `hardware` and `pgvector`, there is no `experimental` namespace, and the console still
+  ships in the core wheel.
+- **Which version pip installs** (#372, docs). The README, the user guide and `api-stability.md` now say
+  that `pip install turboquant-pro` gives 1.9.1, that the 2.0 pre-releases need `--pre`, and that the
+  docs follow master. Before, they named 1.8.0, 1.9.0 and 2.0.0a3 as current. Cutting a release from
+  master is the owner's step and is still open.
+- **Sharded IVF search returned deleted rows** (#380, in part). `_ivf_scan_shards` scored the posting
+  lists without reading the shards' tombstones. A row deleted from a shard kept coming back from
+  `search(nprobe=...)`, while the flat path skipped it. It now skips deleted rows. Filtered search, IVF
+  add/delete/save and delete cost that does not grow with tombstones remain open.
 
 ### 2026-11-28: `tqp plan leakage` reads its verdict against a noise floor
 - The holder is estimated from a sample, and an estimated holder always shows a little information. The first

@@ -499,7 +499,12 @@ def test_plan_embeddings_json(capsys, tmp_path):
     p = _save_embeddings(tmp_path)
     rc = main(["plan", "embeddings", "--embeddings", p, "--sample", "50"])
     doc = json.loads(capsys.readouterr().out)
-    assert rc in (0, 1)  # 0 unless the preview is vacuous on this data
+    # The exit code is the plan's verdict, and a vacuous or failed certificate
+    # preview is never a pass (issue #376: the test accepted either code).
+    assert rc == (0 if doc["passed"] else 1)
+    preview = doc["certificate_preview"]
+    if preview.get("vacuous") or "error" in preview:
+        assert doc["passed"] is False
     assert doc["schema"] == "turboquant-pro/embedding-plan"
     assert "recommended" in doc and "alternatives" in doc
     assert "certificate_preview" in doc  # rank floor, not cosine, is acceptance

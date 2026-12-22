@@ -639,6 +639,10 @@ class ShardedIndex:
         # discipline as the shard build itself). The per-cell radius is a running
         # ``np.maximum`` accumulator (idempotent under re-application), checkpointed
         # atomically after each shard and reloaded on resume.
+        # Release the cached routing table before its file is replaced: Windows
+        # refuses to replace a file that is memory-mapped, and on any OS the
+        # cached map would keep routing by the old table (issue #376).
+        self._ivf_occupancy = None
         radius_ckpt = os.path.join(self._dir, "coarse_radius.partial.npy")
         radius = np.zeros(nlist, dtype=np.float32)
         if resume and os.path.exists(radius_ckpt):
@@ -1135,11 +1139,20 @@ class ShardedIndex:
             )  # only cell slices read
             ids_g = np.asarray(shard._ids)
             adc = shard._adc
+            # Deleted rows stay in the posting lists until the IVF is rebuilt;
+            # the flat path skips them through TQEIndex.search, and so must this
+            # one (issue #380: it returned them).
+            tomb = np.asarray(shard._tomb)
+            dead = bool(tomb.any())
             for c, qs in cell_qs.items():
                 s, e = int(offsets[c]), int(offsets[c + 1])
                 if e <= s:
                     continue
                 rows = np.asarray(members[s:e])  # ascending → sequential code reads
+                if dead:
+                    rows = rows[tomb[rows] == 0]
+                    if not len(rows):
+                        continue
                 cc = adc._cent[adc._codes[rows]]  # one gather serves every query on c
                 qa = np.asarray(qs)
                 adc_m = cc @ q_rot[qa].T  # (m, |qs|) batched over the cell's queries
@@ -1177,8 +1190,10 @@ class ShardedIndex:
         return best_ids, best_sc
 
     def close(self) -> None:
-        """Drop the cached open shards (releasing their memory maps / fds)."""
+        """Drop the cached open shards and routing table (releasing their memory
+        maps and file handles)."""
         self._open.clear()
+        self._ivf_occupancy = None
 
     # ------------------------------------------------------------------ #
     # Introspection                                                      #

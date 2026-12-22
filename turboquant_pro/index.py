@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import sys
+import warnings
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -787,7 +788,8 @@ class TQEIndex:
           metric or code width it does not scan) the reference scorer runs
           instead, and the provenance says why.
 
-        ``exact=True`` is the older spelling of ``mode="exact"``.
+        ``exact=True`` is the older spelling of ``mode="exact"``, deprecated: it
+        warns (``DeprecationWarning``) and will be removed in a later release.
 
         After the call, :attr:`last_scorer` holds the search's provenance (the
         mode asked for, the first-stage scorer that ran and its kernel
@@ -807,6 +809,13 @@ class TQEIndex:
         basis. Results are compared as approximate against exact only when the
         rerank read stored originals; a rerank of reconstructions is not exact.
         """
+        if exact:
+            # The Stable-API promise is a deprecation before a change (#375).
+            warnings.warn(
+                "TQEIndex.search(exact=True) is deprecated; pass mode='exact'",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         mode = _scorer.resolve_mode(mode, exact)
         k = _args.check_k(k)
         rerank = _args.check_rerank(rerank)

@@ -53,7 +53,8 @@ def test_exact_mode_and_exact_true_return_the_same_ranking():
     x = _corpus()
     idx = TQEIndex.create(x, output_dim=32, bits=4, seed=1)
     a, asc = idx.search(x[:20], k=10, mode="exact")
-    b, bsc = idx.search(x[:20], k=10, exact=True)
+    with pytest.warns(DeprecationWarning, match="mode='exact'"):
+        b, bsc = idx.search(x[:20], k=10, exact=True)
     np.testing.assert_array_equal(a, b)
     np.testing.assert_array_equal(asc, bsc)
 
@@ -183,3 +184,45 @@ def test_the_ivf_fast_scan_names_the_kernel():
     ivf = IVFIndex.create(x, output_dim=32, bits=4)
     ivf.search(x[:3], k=5, nprobe=4)
     assert ivf.last_scorer["first_stage"]["semantics"] == "approximate"
+
+
+def test_importing_the_package_does_not_load_the_optional_integrations():
+    """Issue #375: hf_cache (torch + transformers), faiss_index and cuda_search
+    load on first use, so `import turboquant_pro` and every `tqp` command stop
+    paying for them."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, turboquant_pro as t;"
+        "mods = ('turboquant_pro.hf_cache', 'turboquant_pro.faiss_index',"
+        " 'turboquant_pro.cuda_search', 'torch', 'transformers');"
+        "print([m for m in mods if m in sys.modules]);"
+        "print('TurboQuantCache' in dir(t))"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    ).stdout.split("\n")
+    assert out[0] == "[]" and out[1] == "True"
+
+
+def test_a_lazy_name_whose_import_fails_is_an_attribute_error(monkeypatch):
+    """hasattr() and tools that walk dir() must survive a missing optional
+    dependency; the error still names the import that failed."""
+    import importlib
+
+    import turboquant_pro as t
+
+    real = importlib.import_module
+
+    def fake(name, package=None):
+        if name == ".faiss_index":
+            raise ImportError("No module named 'faiss'")
+        return real(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", fake)
+    monkeypatch.delitem(t.__dict__, "TurboQuantFAISS", raising=False)
+    assert not hasattr(t, "TurboQuantFAISS")
+    with pytest.raises(AttributeError, match="faiss") as e:
+        t.TurboQuantFAISS  # noqa: B018
+    assert isinstance(e.value.__cause__, ImportError)

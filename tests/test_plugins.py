@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 
 import turboquant_pro.plugins as plugins
+from turboquant_pro import _entry_points
 from turboquant_pro.plugin_conformance import assert_conformance, run_conformance
 from turboquant_pro.plugins import (
     TARGET_KV_KEY,
@@ -95,7 +96,7 @@ class TestRegistry:
             targets=frozenset({TARGET_KV_KEY}),
         )
         eps = [_FakeEP("good", good), _FakeEP("broken", RuntimeError("boom"))]
-        monkeypatch.setattr(plugins.metadata, "entry_points", lambda group: eps)
+        monkeypatch.setattr(_entry_points.metadata, "entry_points", lambda group: eps)
         monkeypatch.setitem(plugins.__dict__, "_ENTRY_POINTS_LOADED", False)
         try:
             new = plugins.load_entry_point_plugins(force=True)
@@ -272,3 +273,35 @@ class TestResolvePlugins:
         q = next(v for n, v in rec.items() if "q_proj" in n)
         assert q["family"] == "symmetric"
         assert {"gptq", "awq", "bnb_nf4"} <= set(q["plugins"])
+
+
+def test_entry_points_are_found_with_the_python_3_9_api(monkeypatch):
+    """Issue #376: entry_points(group=...) is 3.10+; on 3.9 entry_points() takes
+    no arguments and returns {group: entry points}. Discovery must find the
+    plugin, not swallow the TypeError and find nothing."""
+    from turboquant_pro import plugins
+    from turboquant_pro.plugins import PluginSpec
+
+    class _EP:
+        name = "py39"
+
+        def load(self):
+            return spec
+
+    spec = PluginSpec(
+        name="py39_external",
+        factory=lambda **kw: plugins.create("per_channel", **kw),
+        targets=frozenset({plugins.TARGET_KV_KEY}),
+    )
+
+    def entry_points_39():  # no keyword: the 3.9 signature
+        return {plugins.ENTRY_POINT_GROUP: (_EP(),), "other.group": ()}
+
+    monkeypatch.setattr(_entry_points.metadata, "entry_points", entry_points_39)
+    assert [e.name for e in _entry_points.select(plugins.ENTRY_POINT_GROUP)] == ["py39"]
+    assert _entry_points.select("missing.group") == []
+    monkeypatch.setitem(plugins.__dict__, "_ENTRY_POINTS_LOADED", False)
+    try:
+        assert plugins.load_entry_point_plugins(force=True) == ["py39_external"]
+    finally:
+        plugins._REGISTRY.pop("py39_external", None)

@@ -7,7 +7,7 @@ This is the shortest path from a corpus of embeddings to a compressed index you 
 pip install turboquant-pro
 ```
 
-> This workflow and the **`tqp` CLI** used in the [certification](certification.md) and [claim-replay](claim_replay.md) guides both ship in **1.8.0**, the current PyPI release — `pip install turboquant-pro` (add `[torch]` for the tracer).
+> This workflow and the **`tqp` CLI** used in the [certification](certification.md) and [claim-replay](claim_replay.md) guides shipped in **1.8.0**. `pip install turboquant-pro` installs 1.9.1, the newest stable release; `pip install --pre turboquant-pro` gets the 2.0 pre-release, and this guide follows master, which is ahead of both (issue #372). Add `[torch]` for the tracer.
 
 ## 1. Compress and search (the library)
 
