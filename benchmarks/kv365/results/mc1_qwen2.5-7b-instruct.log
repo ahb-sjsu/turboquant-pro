@@ -1,0 +1,8 @@
+[kv365] turboquant_pro from /home/claude/tqp365/turboquant_pro/hf_cache.py
+`torch_dtype` is deprecated! Use `dtype` instead!
+Skipping import of cpp extensions due to incompatible torch version. Please upgrade to torch >= 2.11.0 (found 2.10.0+cu128).
+Loading weights:   0%|          | 0/339 [00:00<?, ?it/s]Loading weights:   0%|          | 1/339 [00:00<01:49,  3.08it/s]Loading weights:  15%|█▌        | 52/339 [00:00<00:01, 146.22it/s]Loading weights:  22%|██▏       | 76/339 [00:00<00:01, 164.36it/s]Loading weights:  30%|██▉       | 101/339 [00:00<00:01, 181.09it/s]Loading weights:  37%|███▋      | 124/339 [00:00<00:01, 187.11it/s]Loading weights:  44%|████▎     | 148/339 [00:00<00:00, 198.91it/s]Loading weights:  51%|█████     | 172/339 [00:01<00:00, 204.81it/s]Loading weights:  58%|█████▊    | 196/339 [00:01<00:00, 205.54it/s]Loading weights:  65%|██████▍   | 220/339 [00:01<00:00, 195.92it/s]Loading weights:  76%|███████▌  | 256/339 [00:01<00:00, 226.54it/s]Loading weights:  83%|████████▎ | 282/339 [00:01<00:00, 228.68it/s]Loading weights:  93%|█████████▎| 316/339 [00:01<00:00, 240.04it/s]Loading weights: 100%|██████████| 339/339 [00:01<00:00, 202.12it/s]
+[MC1] q0 prompt 4101 tokens, 3589 spilled: K/V EQUAL at 252 of 252 calls; logits max|diff| memo off vs on 4.06, on vs on 4.06; tokens differ over 9 steps
+[MC1] q1 prompt 3438 tokens, 2926 spilled: K/V EQUAL at 252 of 252 calls; logits max|diff| memo off vs on 3.47, on vs on 3.86; tokens same over 9 steps
+[MC1] q2 prompt 4488 tokens, 3976 spilled: K/V EQUAL at 252 of 252 calls; logits max|diff| memo off vs on 0.264, on vs on 1.89; tokens same over 9 steps
+MC1 PASS

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### 2026-12-23: the shipped KV cache measured against fp16 (#365)
+- **`TurboQuantCache` with its defaults, LongBench qasper, 200 questions, two models.** The plan, the bars
+  and the checks were registered before the run (`benchmarks/kv365/REGISTRATION.md`); the result is in
+  `benchmarks/kv365/RESULTS.md`, with the per-question outputs beside it. Qwen2.5-7B-Instruct: 42.42
+  against 43.82 for fp16 (difference -1.39, SE 0.91). Llama-3.1-8B-Instruct: 46.29 against 45.49 (+0.80,
+  SE 1.05). Both registered bars pass on both models: the shipped cache is not detectably worse than fp16
+  or than the published LongBench configuration. The cache stored about 37% of the fp16 bytes.
+- **What the run cannot show.** A loss under about 2.5 to 3 F1 points would usually have passed, so the
+  Qwen result is not evidence of equality with fp16. One task, two models; the 128 generated tokens stayed
+  in fp16, so quantizing generated tokens is still unmeasured.
+- The README's KV paragraph and the `TurboQuantCache` docstring give these numbers in place of the "not
+  yet measured" note. No code path changed.
+
 ### 2026-12-22: filtered search; deleted rows are skipped inside the scan (#380, in part)
 - **`TQEIndex.search(..., filter=...)`** restricts a search to a set of rows. `filter` is the external ids
   that may be returned (any iterable of ints; unknown ids are ignored) or a boolean array over the stored

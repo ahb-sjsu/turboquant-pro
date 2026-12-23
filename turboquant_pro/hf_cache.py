@@ -25,8 +25,13 @@ quantizers (we do **not** reinvent them):
   (zero-point) NF4 + ``outlier_frac`` dense-sparse fp16 outliers, the key codebook
   of :meth:`TurboQuantKVCache.robust`. The codebook tied NF4 on Llama/Mistral and
   recovered the Qwen2.5 collapse in a different setup (32-token groups, sink
-  tokens, 128-token hot window, prefill quantized once); this cache's own
-  configuration has not been measured end to end yet (issue #365).
+  tokens, 128-token hot window, prefill quantized once). This cache with its
+  defaults was then measured on LongBench qasper, 200 questions, under bars
+  registered before the run (issue #365, ``benchmarks/kv365/RESULTS.md``):
+  42.42 against 43.82 for fp16 on Qwen2.5-7B (difference -1.39, SE 0.91) and
+  46.29 against 45.49 on Llama-3.1-8B (+0.80, SE 1.05). Neither difference is
+  detectable at two standard errors; a loss under about 2.5 F1 points would
+  not have shown. Generated tokens stayed in the hot window in that run.
 * **values** -> :class:`turboquant_pro.core.TurboQuantKV` (PolarQuant: random
   rotation + per-vector norm + Lloyd-Max), bit-packed, per-token.
 
