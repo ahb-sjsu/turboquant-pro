@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### 2026-12-23: exports for a target that quantizes on its side (#381, in part)
+- **`export_compressed(..., vector="original", compressed=False)`.** The exporters sent each target the
+  lossy reconstruction as float32 plus a base64 copy of the compressed bytes, so the target stored more than
+  the raw vectors. `vector="original"` sends the rows as given and `compressed=False` leaves the copy out.
+  The defaults are unchanged.
+- **`export.native_quantization(target, method, bits)`** returns the setting each target documents for
+  storing vectors quantized: Qdrant `turbo` and `scalar`, Milvus `hnsw_sq` and `ivf_rabitq`, Weaviate `rq`
+  and `sq`, with the page each was read from. Read from the documentation on 2026-12-23; not run against a
+  live server. Nothing is recorded for Pinecone.
+- Not changed: the Postgres `tqvector` type still has no index access method.
+
 ### 2026-12-23: the shipped KV cache measured against fp16 (#365)
 - **`TurboQuantCache` with its defaults, LongBench qasper, 200 questions, two models.** The plan, the bars
   and the checks were registered before the run (`benchmarks/kv365/REGISTRATION.md`); the result is in

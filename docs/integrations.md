@@ -65,6 +65,20 @@ max_ctx = mgr.estimate_capacity(max_memory_gb=4.0)        # ~32K instead of ~8K
 #### Cross-framework export
 `export_compressed(ids, embeddings, tq, format="qdrant")` formats compressed embeddings for **Milvus, Qdrant, Weaviate, Pinecone**, or a portable JSON format (decompressed float for native search + compressed bytes as base64 for storage).
 
+By default the target therefore stores a full float32 vector plus the base64 copy, so the export saves nothing on the target's side. To have the target hold the vectors quantized, turn on its own quantization and send it the original rows:
+
+```python
+from turboquant_pro.export import export_compressed, native_quantization
+
+setting = native_quantization("qdrant", "turbo", bits=2)
+# setting["config"] == {"turbo": {"bits": "bits2"}}, to put in the collection's quantization_config
+records = export_compressed(ids, embeddings, tq, format="qdrant", vector="original", compressed=False)
+```
+
+`vector="original"` sends the rows as given, so the target does not quantize a vector that was already quantized and rebuilt. `compressed=False` leaves the base64 copy out. `native_quantization(target)` lists the methods recorded for a target: Qdrant `turbo` and `scalar`, Milvus `hnsw_sq` and `ivf_rabitq`, Weaviate `rq` and `sq`. Each answer names the documentation page it was read from. The settings were read from that documentation on 2026-12-23 and were not run against a live server. No setting is recorded for Pinecone, whose index documentation shows no user-set quantization.
+
+The trade-off: with the target's quantization, the target's own codec decides recall and memory, and this library's codec is not in the search path. Use the default export when the reconstruction itself is what you want searched, or when the base64 copy is the archive.
+
 #### Agent frameworks (LangChain / DSPy / MCP / custom GPT)
 `turboquant_pro.agent_tools` is a small JSON-in/JSON-out surface with docstrings written for tool-calling models — `best_compression_at_recall` ("best ratio at a target recall"), `certify_ranking` (the distribution-free rank certificate), and `recommend_kv_key_quantizer` (the (A2) key probe). Each takes the **goal as a runtime argument** (target recall / consumer metric) and accepts against that goal, never reconstruction cosine.
 

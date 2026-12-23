@@ -22,6 +22,7 @@ from turboquant_pro.export import (
     QdrantExporter,
     WeaviateExporter,
     export_compressed,
+    native_quantization,
     supported_formats,
 )
 from turboquant_pro.pgvector import CompressedEmbedding, TurboQuantPGVector
@@ -266,3 +267,100 @@ class TestConvenienceFunction:
         for fmt in supported_formats():
             records = export_compressed(ids, embeddings, tq, format=fmt)
             assert len(records) == N, f"format={fmt!r} returned wrong count"
+
+
+# ------------------------------------------------------------------ #
+# Exporting for a target that quantizes on its side (issue #381)      #
+# ------------------------------------------------------------------ #
+
+_VECTOR_KEY = {
+    "generic": lambda r: r["vector_f32"],
+    "milvus": lambda r: r["vector"],
+    "qdrant": lambda r: r["vector"]["default"],
+    "weaviate": lambda r: r["vector"],
+    "pinecone": lambda r: r["values"],
+}
+
+
+@pytest.mark.parametrize("fmt", sorted(_VECTOR_KEY))
+def test_original_vectors_without_the_payload(fmt, ids, embeddings, tq):
+    """``vector="original"`` sends the rows as given, and ``compressed=False``
+    leaves the base64 copy out, so nothing is compressed at all."""
+
+    class NoCompress:
+        def compress_batch(self, x):
+            raise AssertionError("nothing should be compressed")
+
+    recs = export_compressed(
+        ids, embeddings, NoCompress(), format=fmt, vector="original", compressed=False
+    )
+    assert len(recs) == N
+    for r, row in zip(recs, embeddings):
+        np.testing.assert_array_equal(
+            np.asarray(_VECTOR_KEY[fmt](r), dtype=np.float32), row
+        )
+        assert "tq_compressed" not in str(r) and "compressed_b" not in str(r)
+
+
+@pytest.mark.parametrize("fmt", sorted(_VECTOR_KEY))
+def test_default_export_is_unchanged(fmt, ids, embeddings, tq):
+    """The default still sends the reconstruction and the payload."""
+    recs = export_compressed(ids, embeddings, tq, format=fmt)
+    orig = export_compressed(ids, embeddings, tq, format=fmt, vector="original")
+    first = np.asarray(_VECTOR_KEY[fmt](recs[0]), dtype=np.float32)
+    expect = tq.decompress_embedding(tq.compress_batch(embeddings)[0])
+    np.testing.assert_array_equal(first, expect)
+    assert not np.array_equal(first, embeddings[0])  # 3 bits is lossy
+    np.testing.assert_array_equal(
+        np.asarray(_VECTOR_KEY[fmt](orig[0]), dtype=np.float32), embeddings[0]
+    )
+    assert "compressed" in str(recs[0]) and "compressed" in str(orig[0])
+
+
+def test_export_refuses_an_unknown_vector_choice(ids, embeddings, tq):
+    with pytest.raises(ValueError, match="vector must be one of"):
+        export_compressed(ids, embeddings, tq, format="qdrant", vector="float16")
+
+
+def test_native_quantization_settings():
+    assert native_quantization("qdrant")["methods"] == ["scalar", "turbo"]
+    assert native_quantization("pinecone")["methods"] == []
+    q = native_quantization("qdrant", "turbo", bits=2)
+    assert q["config"] == {"turbo": {"bits": "bits2"}}
+    assert q["verified_against_server"] is False and q["source"].startswith("https://")
+    assert native_quantization("qdrant", "turbo")["config"] == {
+        "turbo": {"bits": "bits4"}
+    }
+    assert native_quantization("qdrant", "turbo", bits=1.5)["config"] == {
+        "turbo": {"bits": "bits1_5"}
+    }
+    assert native_quantization("qdrant", "turbo", bits=2.0)["bits"] == 2
+    assert native_quantization("qdrant", "scalar")["config"] == {
+        "scalar": {"type": "int8"}
+    }
+    m = native_quantization("milvus", "hnsw_sq", bits=4)
+    assert m["config"] == {"index_type": "HNSW_SQ", "params": {"sq_type": "SQ4U"}}
+    assert native_quantization("milvus", "hnsw_sq")["config"]["params"] == {
+        "sq_type": "SQ8"
+    }
+    assert native_quantization("milvus", "ivf_rabitq")["bits"] is None
+    assert native_quantization("weaviate", "rq", bits=1)["config"] == {
+        "quantizer": "rq",
+        "bits": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    "args,match",
+    [
+        (("faiss",), "Unknown export format"),
+        (("qdrant", "pq"), "no native quantization 'pq'"),
+        (("pinecone", "turbo"), "known: none"),
+        (("qdrant", "turbo", 3), "documents"),
+        (("weaviate", "rq", 2), "documents"),
+        (("milvus", "ivf_rabitq", 1), "takes no bit width"),
+    ],
+)
+def test_native_quantization_refuses_what_is_not_documented(args, match):
+    with pytest.raises(ValueError, match=match):
+        native_quantization(*args)
