@@ -25,7 +25,10 @@
 - **`tqp query` takes `WHERE id IN (...)`.** It restricts the search to the listed ids, and is the only
   `WHERE` (an index stores no other columns). A plan for a filtered statement warns that the calibration
   sweep was measured without a filter, so its predicted recall does not cover the filter.
-- Still open in #380: a filter in the sharded search, and IVF add and save.
+- **`ShardedIndex.search(..., filter=ids)`.** Every shard leaves the rows outside `ids` out of its own scan,
+  in the flat fan-out and in the IVF fan-out (also with `workers > 1`). A boolean mask is refused: a sharded
+  index has no single row order to lay one over.
+- Still open in #380: adding rows to an IVF index and saving one.
 
 ### 2026-12-21: red-team fixes, first batch (tracking issue #384)
 - **One search contract** (#345, #351, #353). Every index refuses `k < 1`, a non-integer `k`, a negative

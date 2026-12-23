@@ -385,3 +385,56 @@ def test_ivf_bad_filter_and_delete_arguments_are_refused(ivf_corpus):
         ivf.search(ivf_corpus[:2], k=3, nprobe=2, filter=[0.5, 1.5])
     with pytest.raises(ValueError):
         ivf.delete([0.5])
+
+
+# --------------------------------------------------------------------------- #
+# ShardedIndex: filter in the flat and the IVF fan-out                        #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture(scope="module")
+def sharded(tmp_path_factory, ivf_corpus):
+    from turboquant_pro import ShardedIndex
+
+    d = str(tmp_path_factory.mktemp("sh") / "s")
+    sh = ShardedIndex.create(ivf_corpus, d, shard_size=700, output_dim=OUT, bits=4)
+    sh.build_ivf(nlist=32)
+    yield sh
+    sh.close()
+
+
+@pytest.mark.parametrize("kw", [{}, {"nprobe": 32}], ids=["flat", "ivf-all-cells"])
+def test_sharded_filter_is_the_unfiltered_ranking_restricted(sharded, ivf_corpus, kw):
+    n = len(ivf_corpus)
+    q = ivf_corpus[:20]
+    allowed = np.arange(0, n, 5)
+    skip = np.ones(n, dtype=bool)
+    skip[allowed] = False
+    full, _ = sharded.search(q, k=n, mode="exact", **kw)
+    got, sc = sharded.search(q, k=10, mode="exact", filter=allowed, **kw)
+    np.testing.assert_array_equal(got, _restricted(full, skip, 10))
+    assert np.isfinite(sc).all()
+
+
+@pytest.mark.parametrize("kw", [{}, {"nprobe": 32}, {"nprobe": 4}])
+def test_sharded_filter_never_returns_other_rows(sharded, ivf_corpus, kw):
+    allowed = [3, 800, 1500, 2222, 3999, 10**9]  # one per shard or so, one unknown
+    got, sc = sharded.search(ivf_corpus[:10], k=10, filter=allowed, **kw)
+    seen = set(got.ravel().tolist()) - {-1}
+    assert seen <= set(allowed[:-1])
+    assert np.isnan(sc[got < 0]).all()
+    if kw.get("nprobe") != 4:  # every cell or every row scanned: all five come back
+        assert all(sorted(r[r >= 0].tolist()) == allowed[:-1] for r in got)
+
+
+def test_sharded_filter_with_workers_matches_serial(sharded, ivf_corpus):
+    allowed = np.arange(0, len(ivf_corpus), 3)
+    a, sa = sharded.search(ivf_corpus[:15], k=10, nprobe=8, filter=allowed)
+    b, sb = sharded.search(ivf_corpus[:15], k=10, nprobe=8, filter=allowed, workers=3)
+    np.testing.assert_array_equal(a, b)
+    np.testing.assert_array_equal(sa, sb)
+
+
+def test_sharded_refuses_a_boolean_mask(sharded, ivf_corpus):
+    with pytest.raises(ValueError, match="not a boolean mask"):
+        sharded.search(ivf_corpus[:2], k=3, filter=np.ones(len(ivf_corpus), dtype=bool))

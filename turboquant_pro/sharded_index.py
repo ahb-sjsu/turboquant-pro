@@ -846,8 +846,17 @@ class ShardedIndex:
         top_probe: int | None = None,
         rerank_store=None,
         mode: str | None = None,
+        filter=None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Global top-``k`` external ids per query across all shards.
+
+        ``filter`` restricts the search to a set of rows: an iterable of the
+        external ids that may be returned (ids no shard holds are ignored). Each
+        shard leaves the other rows out of its own scan, in the flat and in the
+        IVF fan-out, so the merged result holds ``k`` rows whenever ``k`` live
+        listed rows exist in the shards (flat) or in the probed cells (IVF). A
+        boolean mask is not accepted here: a sharded index has no single row
+        order to lay one over.
 
         ``mode`` chooses the scan's scorer as in :meth:`TQEIndex.search`. The flat
         fan-out passes it to every shard; the IVF fan-out always scores with the
@@ -894,6 +903,15 @@ class ShardedIndex:
                 "queries must be one vector or a 2-D batch of finite values, "
                 f"got shape {q.shape}"
             )
+        allow = None
+        if filter is not None:
+            kind, f = _args.as_row_filter(filter, self._n_rows)
+            if kind != "ids":
+                raise ValueError(
+                    "a sharded search takes the ids that may be returned, not a "
+                    "boolean mask: there is no single row order across shards"
+                )
+            allow = np.unique(f)
         use_ivf = nprobe is not None and self._ivf_meta is not None
         if use_ivf:
             tiered = bool(rerank and rerank_store is not None)
@@ -934,11 +952,14 @@ class ShardedIndex:
                     workers,
                     top_probe,
                     rerank_store,
+                    allow,
                 )
             ids_parts, sc_parts = [], []
             for i in range(len(self._shards)):
                 shard = self._get_shard(i)
-                ids, sc = shard.search(q, k=k, rerank=rerank, block=block, mode=mode)
+                ids, sc = shard.search(
+                    q, k=k, rerank=rerank, block=block, mode=mode, filter=allow
+                )
                 self.last_scorer = shard.last_scorer  # shards share basis and config
                 ids_parts.append(ids)
                 sc_parts.append(sc)
@@ -985,12 +1006,13 @@ class ShardedIndex:
         workers,
         top_probe,
         rerank_store,
+        allow=None,
     ):
         """The IVF branch of :meth:`search`, recording its stages on ``tr``."""
         tiered = bool(rerank and rerank_store is not None)
         depth = k * rerank if tiered else k  # widen the shortlist before rescoring
         cand_ids, cand_sc = self._ivf_search(
-            q, depth, nprobe, radius_scale, bound, workers, top_probe
+            q, depth, nprobe, radius_scale, bound, workers, top_probe, allow
         )
         if tr:
             tr.set(scan_path="numpy")
@@ -1025,7 +1047,17 @@ class ShardedIndex:
             "ivf": self._ivf_meta is not None,
         }
 
-    def _ivf_search(self, q, k, nprobe, radius_scale, bound, workers=1, top_probe=None):
+    def _ivf_search(
+        self,
+        q,
+        k,
+        nprobe,
+        radius_scale,
+        bound,
+        workers=1,
+        top_probe=None,
+        allow=None,
+    ):
         """Sublinear IVF search: pick the best ``nprobe`` cells globally, then score
         only those cells' rows across shards (posting lists), merged to a global top-k.
 
@@ -1105,7 +1137,7 @@ class ShardedIndex:
                 partials = list(
                     ex.map(
                         lambda g: self._ivf_scan_shards(
-                            g, q_rot, qbias, cell_qs, nq, k
+                            g, q_rot, qbias, cell_qs, nq, k, allow
                         ),
                         groups,
                     )
@@ -1113,17 +1145,19 @@ class ShardedIndex:
             best_ids, best_sc = self._merge_partials(partials, nq, k)
         else:
             best_ids, best_sc = self._ivf_scan_shards(
-                shard_ids, q_rot, qbias, cell_qs, nq, k
+                shard_ids, q_rot, qbias, cell_qs, nq, k, allow
             )
 
         out_sc = np.where(np.isfinite(best_sc), best_sc, np.nan).astype(np.float32)
         out_ids = np.where(best_sc > -np.inf, best_ids, -1)
         return out_ids, out_sc
 
-    def _ivf_scan_shards(self, shard_indices, q_rot, qbias, cell_qs, nq, k):
+    def _ivf_scan_shards(self, shard_indices, q_rot, qbias, cell_qs, nq, k, allow=None):
         """Score the probed cells over a subset of shards into a partial per-query
         top-k. Opens each shard freshly (no shared cache → thread-safe) and releases it
-        before the next, so open fds stay bounded per worker (~one shard's worth)."""
+        before the next, so open fds stay bounded per worker (~one shard's worth).
+        ``allow`` (sorted unique external ids, or ``None``) is a search filter:
+        rows whose id is not in it are dropped before scoring."""
         best_ids = np.full((nq, k), -1, dtype=np.int64)
         best_sc = np.full((nq, k), -np.inf, dtype=np.float32)
         for si in shard_indices:
@@ -1143,6 +1177,9 @@ class ShardedIndex:
             # the flat path skips them through TQEIndex.search, and so must this
             # one (issue #380: it returned them).
             tomb = np.asarray(shard._tomb)
+            if allow is not None:
+                # One mask per shard for deleted and filtered-out rows alike.
+                tomb = (tomb != 0) | ~np.isin(ids_g, allow)
             dead = bool(tomb.any())
             for c, qs in cell_qs.items():
                 s, e = int(offsets[c]), int(offsets[c + 1])
