@@ -313,3 +313,108 @@ def test_open_refuses_a_single_array_file(tmp_path):
     np.save(p, np.arange(4))
     with pytest.raises(ValueError, match="not an archive"):
         IVFIndex.open(p)
+
+
+# --------------------------------------------------------------------------- #
+# ShardedIndex.add                                                            #
+# --------------------------------------------------------------------------- #
+def _sharded(tmp_path, name, x, **kw):
+    from turboquant_pro import ShardedIndex
+
+    blocks = (x[s : s + 1000] for s in range(0, len(x), 1000))
+    return ShardedIndex.create_streaming(
+        blocks, str(tmp_path / name), output_dim=OUT, bits=4, **kw
+    )
+
+
+def test_sharded_add_is_the_index_built_with_that_block(tmp_path, corpus):
+    """Rows added as a shard give the index that a build over the same blocks
+    gives: same ids, same scores, flat and IVF."""
+    import os
+
+    from turboquant_pro import ShardedIndex
+
+    whole = _sharded(tmp_path, "whole", corpus)
+    part = _sharded(tmp_path, "part", corpus[:2000])
+    part.build_ivf(nlist=16)
+    cent = np.load(os.path.join(part._dir, "coarse_centroids.npy"))
+    whole.build_ivf(centroids=cent)
+
+    ids = part.add(corpus[2000:])
+    np.testing.assert_array_equal(ids, np.arange(2000, N))
+    assert part.n_rows == N and part.n_shards == 3
+    q = corpus[::61]
+    for kw in ({}, {"nprobe": 4}, {"nprobe": 16}, {"rerank": 4}):
+        a, sa = part.search(q, k=10, **kw)
+        b, sb = whole.search(q, k=10, **kw)
+        np.testing.assert_array_equal(a, b)
+        np.testing.assert_array_equal(sa, sb)
+    for name in ("coarse_radius.npy", "coarse_occupancy.npy"):
+        np.testing.assert_array_equal(
+            np.load(os.path.join(part._dir, name)),
+            np.load(os.path.join(whole._dir, name)),
+        )
+    part.close()
+    whole.close()
+
+    # the manifest on disk names the shard: a fresh open sees the rows
+    again = ShardedIndex.open(os.path.join(str(tmp_path / "part"), "manifest.json"))
+    assert again.n_rows == N
+    got, _ = again.search(corpus[2500:2520], k=1, nprobe=16, rerank=10)
+    np.testing.assert_array_equal(got[:, 0], np.arange(2500, 2520))
+    only, _ = again.search(corpus[:3], k=3, filter=[2100, 2200, 5])
+    assert all(sorted(r.tolist()) == [5, 2100, 2200] for r in only)
+    again.close()
+
+
+def test_sharded_add_twice_and_hierarchical_ivf(tmp_path, corpus):
+    sh = _sharded(tmp_path, "h", corpus[:2000])
+    sh.build_ivf(hierarchical=True, top_nlist=4, sub_nlist=4)
+    a = sh.add(corpus[2000:2400])
+    b = sh.add(corpus[2400:])
+    np.testing.assert_array_equal(np.concatenate([a, b]), np.arange(2000, N))
+    assert sh.n_shards == 4 and sh.stats()["n_rows"] == N
+    got, _ = sh.search(corpus[2000:2040], k=1, nprobe=16, rerank=10)
+    np.testing.assert_array_equal(got[:, 0], np.arange(2000, 2040))
+    got, _ = sh.search(corpus[2900:2940], k=1, nprobe=16, rerank=10)
+    np.testing.assert_array_equal(got[:, 0], np.arange(2900, 2940))
+    sh.close()
+
+
+def test_sharded_add_refuses_what_it_cannot_index(tmp_path, corpus):
+    import json as _json
+    import os
+
+    from turboquant_pro import ShardedIndex
+
+    sh = _sharded(tmp_path, "r", corpus[:2000])
+    files = sorted(os.listdir(sh._dir))
+    assert len(sh.add(np.empty((0, DIM), dtype=np.float32))) == 0
+    with pytest.raises(ValueError, match="embeddings must be"):
+        sh.add(np.zeros((2, DIM - 1), dtype=np.float32))
+    bad = corpus[:2].copy()
+    bad[0, 0] = np.inf
+    with pytest.raises(ValueError, match="NaN or infinite"):
+        sh.add(bad)
+    assert sorted(os.listdir(sh._dir)) == files and sh.n_rows == 2000
+
+    # one server's subset of a distributed index
+    with open(sh._manifest_path, encoding="utf-8") as f:
+        manifest = _json.load(f)
+    manifest["shards"] = manifest["shards"][1:]
+    manifest["occ_rows"] = [1]
+    sub_path = os.path.join(sh._dir, "manifest_part.json")
+    with open(sub_path, "w", encoding="utf-8") as f:
+        _json.dump(manifest, f)
+    sub = ShardedIndex.open(sub_path)
+    with pytest.raises(ValueError, match="subset of a distributed index"):
+        sub.add(corpus[:5])
+    sub.close()
+
+    # a second handle that did not see the first one's add
+    other = ShardedIndex.open(sh._manifest_path)
+    sh.add(corpus[2000:2100])
+    with pytest.raises(ValueError, match="changed on disk"):
+        other.add(corpus[2100:2200])
+    other.close()
+    sh.close()

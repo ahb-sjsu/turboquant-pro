@@ -711,28 +711,15 @@ class ShardedIndex:
             # (norms, dots and argmax are row-local), so cells and radii are
             # what the unchunked loop produced, modulo BLAS shape-dependent
             # ULP wobble on exact centroid ties.
-            n_sh = len(adc._codes)
-            chunk_rows = 1_000_000
-            cells = np.empty(n_sh, dtype=np.int64)
-            for s0 in range(0, n_sh, chunk_rows):
-                dd = adc._cent[adc._codes[s0 : s0 + chunk_rows]].astype(
-                    np.float32, copy=False
-                )
-                dd /= np.maximum(np.linalg.norm(dd, axis=1, keepdims=True), 1e-30)
-                if hierarchical:
-                    cc = _assign_hier(dd, top, centroids, sub_nlist, device=device)
-                else:
-                    cc = _assign(dd, centroids, block=block, device=device)
-                cells[s0 : s0 + len(cc)] = cc
-                dots = np.einsum("ij,ij->i", dd, centroids[cc])
-                np.maximum.at(radius, cc, np.arccos(np.clip(dots, -1.0, 1.0)))
-            offsets, members = inverted_lists(cells, nlist)
-            # Members are row positions *within this shard*, so uint32 always
-            # suffices (shards are far below 4.3B rows) — half the sidecar bytes
-            # of int64. Readers take the dtype from the .npy itself, so old
-            # int64 sidecars keep working.
-            if len(members) == 0 or int(members.max()) < 2**32:
-                members = members.astype(np.uint32)
+            offsets, members = self._ivf_assign(
+                adc,
+                centroids,
+                radius,
+                block=block,
+                device=device,
+                top=top if hierarchical else None,
+                sub_nlist=sub_nlist,
+            )
             # Two .npy files (not one .npz) so the large member list is memory-mappable
             # at search time — a probe reads only the cell slices it needs, sequential
             # within a cell (inverted-list members are ascending). Offsets are tiny.
@@ -786,6 +773,145 @@ class ShardedIndex:
             self._ivf_top, self._ivf_leaf_top = top, leaf_top
             self._ivf_sub_nlist = int(sub_nlist)
         return self
+
+    @staticmethod
+    def _ivf_assign(
+        adc, centroids, radius, *, block, device="cpu", top=None, sub_nlist=None
+    ):
+        """Assign one shard's rows to the coarse cells. Returns the shard's
+        posting lists ``(offsets, members)`` and raises ``radius`` (in place)
+        to cover the rows. ``top`` selects the two-level assignment."""
+        n_sh = len(adc._codes)
+        chunk_rows = 1_000_000
+        cells = np.empty(n_sh, dtype=np.int64)
+        for s0 in range(0, n_sh, chunk_rows):
+            dd = adc._cent[adc._codes[s0 : s0 + chunk_rows]].astype(
+                np.float32, copy=False
+            )
+            dd /= np.maximum(np.linalg.norm(dd, axis=1, keepdims=True), 1e-30)
+            if top is not None:
+                cc = _assign_hier(dd, top, centroids, sub_nlist, device=device)
+            else:
+                cc = _assign(dd, centroids, block=block, device=device)
+            cells[s0 : s0 + len(cc)] = cc
+            dots = np.einsum("ij,ij->i", dd, centroids[cc])
+            np.maximum.at(radius, cc, np.arccos(np.clip(dots, -1.0, 1.0)))
+        offsets, members = inverted_lists(cells, len(centroids))
+        # Members are row positions *within this shard*, so uint32 always
+        # suffices (shards are far below 4.3B rows) — half the sidecar bytes
+        # of int64. Readers take the dtype from the .npy itself, so old
+        # int64 sidecars keep working.
+        if len(members) == 0 or int(members.max()) < 2**32:
+            members = members.astype(np.uint32)
+        return offsets, members
+
+    # ------------------------------------------------------------------ #
+    # Adding rows                                                        #
+    # ------------------------------------------------------------------ #
+    def add(
+        self, embeddings: np.ndarray, *, keep_originals: bool | None = None
+    ) -> np.ndarray:
+        """Add rows to a built index as **one new shard**. Returns their ids,
+        which continue after the largest id the index holds.
+
+        The new shard is coded with the basis and quantizer of the existing
+        shards, so its scores are comparable with theirs. When the index has an
+        IVF layer the new rows are assigned to its existing cells: the cells are
+        not refitted, the per-cell radius grows where a new row needs it, and
+        the routing table gains a row for the shard. ``keep_originals=None``
+        keeps the original rows exactly when the first shard has them.
+
+        Files are written before the manifest names them, and the manifest is
+        replaced atomically, so a crash leaves the index as it was. One writer
+        at a time: another process, or another ``ShardedIndex`` object opened on
+        the same manifest, does not see the shard until it reopens the index.
+        Every call makes a shard, so add rows in large batches; a partition
+        sub-manifest (one server's subset of a distributed index) is refused,
+        because the routing table belongs to the whole index.
+        """
+        x = np.asarray(embeddings, dtype=np.float32)
+        base = self._get_shard(0)
+        dim = base._adc.input_dim
+        if x.ndim != 2 or x.shape[1] != dim:
+            raise ValueError(f"embeddings must be (n, {dim}), got {tuple(x.shape)}")
+        if len(x) == 0:
+            return np.empty(0, dtype=np.int64)
+        if not np.isfinite(x).all():
+            raise ValueError("embeddings contain NaN or infinite values")
+        with open(self._manifest_path, encoding="utf-8") as f:
+            manifest = json.load(f)
+        if manifest.get("occ_rows") is not None:
+            raise ValueError(
+                "this manifest is one server's subset of a distributed index; "
+                "add rows to the full index and partition it again"
+            )
+        if len(manifest["shards"]) != len(self._shards):
+            raise ValueError(
+                "the manifest changed on disk since this index was opened; "
+                "reopen it before adding rows"
+            )
+        if keep_originals is None:
+            keep_originals = base._originals is not None
+        first_id = max(s.id_max for s in self._shards) + 1
+        ids = np.arange(first_id, first_id + len(x), dtype=np.int64)
+        taken = {s.path for s in self._shards}
+        number = len(self._shards)
+        while f"shard_{number:05d}.tqe" in taken:
+            number += 1
+        meta = self.write_shard(
+            self._dir,
+            x,
+            number,
+            ids=ids,
+            basis_from=os.path.join(self._dir, self._shards[0].path),
+            keep_originals=keep_originals,
+        )
+        radius = None
+        if self._ivf_meta is not None:
+            centroids, old_radius = self._load_ivf()
+            radius = np.array(old_radius, dtype=np.float32)
+            nlist = len(centroids)
+            shard = TQEIndex.open(os.path.join(self._dir, meta["path"]), mmap=True)
+            offsets, members = self._ivf_assign(
+                shard._adc,
+                centroids,
+                radius,
+                block=max(1024, 50_000_000 // max(nlist, 1)),
+                top=self._ivf_top if self._ivf_hier else None,
+                sub_nlist=self._ivf_sub_nlist,
+            )
+            del shard
+            side = os.path.join(self._dir, os.path.splitext(meta["path"])[0] + ".ivf")
+            _atomic.save_npy(side + ".off.npy", offsets)
+            _atomic.save_npy(side + ".memb.npy", members)
+            # A larger radius only widens a bound, so it is safe to write before
+            # the manifest names the shard; the same holds for a routing table
+            # with one row more than the manifest has shards.
+            _atomic.save_npy(os.path.join(self._dir, self._ivf_meta["radius"]), radius)
+            ckpt = os.path.join(self._dir, "coarse_radius.partial.npy")
+            if os.path.exists(ckpt):
+                _atomic.save_npy(ckpt, radius)
+            if self._ivf_meta.get("occupancy"):
+                occ_path = os.path.join(self._dir, self._ivf_meta["occupancy"])
+                occupancy = np.load(occ_path)
+                self._ivf_occupancy = None  # release the map before replacing it
+                held = len(self._shards)  # the new shard's row in the table
+                grown = np.zeros((held + 1, nlist), dtype=bool)
+                grown[:held] = occupancy[:held]
+                grown[held] = np.diff(offsets) > 0
+                _atomic.save_npy(occ_path, grown)
+        manifest["shards"].append(meta)
+        manifest["n_shards"] = len(manifest["shards"])
+        manifest["n_rows"] = int(manifest["n_rows"]) + len(x)
+        _atomic.write_json(self._manifest_path, manifest, indent=2)
+        self._shards.append(
+            ShardRef(meta["path"], meta["n_rows"], meta["id_min"], meta["id_max"])
+        )
+        self._occ_rows.append(len(self._shards) - 1)
+        self._n_rows += len(x)
+        if radius is not None:
+            self._ivf_radius = radius
+        return ids
 
     def _shard_routes(self):
         """cell -> shards holding it, as a (n_shards, nlist) bool table.

@@ -52,8 +52,13 @@
   others (shapes, cell boundaries, row numbers each exactly once, code range, finite norms) and refuses a
   file that does not fit with a `ValueError`. The layout is experimental, like the class: it is not the
   `.tqe` container and a later version may not read it.
-- Still open in #380: adding rows to a `ShardedIndex` after it is built. No timing of filtered or
-  post-delete search has been taken.
+- **`ShardedIndex.add(rows)`** appends rows as one new shard, coded with the basis and quantizer of the
+  existing shards, and returns their ids. With an IVF layer (flat or two-level) the rows are assigned to the
+  existing cells, the per-cell radius grows where needed and the routing table gains the shard. Files are
+  written before the manifest names them and the manifest is replaced atomically. One writer at a time: a
+  handle whose manifest changed on disk is refused, and so is a partition sub-manifest. A test checks that
+  the result equals the index built over the same blocks (ids, scores, radius, routing table).
+- No timing of filtered or post-delete search has been taken.
 
 ### 2026-12-21: red-team fixes, first batch (tracking issue #384)
 - **One search contract** (#345, #351, #353). Every index refuses `k < 1`, a non-integer `k`, a negative
