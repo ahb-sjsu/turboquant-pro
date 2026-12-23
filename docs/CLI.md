@@ -550,6 +550,7 @@ A SQL-ish workload interface over TQE indexes — one statement per invocation
 ANALYZE INDEX 'x.tqe' [USING QUERIES 'q.npy']
 EXPLAIN SELECT id, score FROM 'x.tqe' ORDER BY COSINE(:q) LIMIT 10 WITH (RECALL >= 0.95)
 SELECT id, score FROM 'x.tqe' ORDER BY COSINE(:q) LIMIT 10 WITH (RECALL >= 0.95, CERTIFY)
+SELECT id, score FROM 'x.tqe' WHERE id IN (3, 17, 42) ORDER BY COSINE(:q) LIMIT 10
 ```
 
 `ANALYZE` builds a statistics catalog (index geometry — intrinsic dimension,
@@ -558,6 +559,12 @@ sweep); `EXPLAIN` shows the calibration-based plan for a declared target;
 `SELECT ... WITH (RECALL >= r)` plans an operating point from the measured
 sweep and executes it. The declared target is the acceptance signal — the
 coherence rule as a query language. `:q` binds `--queries`.
+
+`WHERE id IN (...)` restricts the search to those ids; it is the only `WHERE`,
+because a TQE index stores ids and vectors and no other columns. The filter runs
+inside the scan, so `LIMIT k` rows come back whenever `k` of the listed ids are
+live. The calibration sweep is measured without a filter: a plan for a filtered
+statement carries a warning that its predicted recall does not cover the filter.
 
 ### `tqp anatomy --npy x.npy [--queries q.npy] [--k 10] [--hub-quantile 0.99] [--limit N] [--out anatomy.json]`
 The **hub anatomy vector** of a corpus (added in 1.9.1; primer:

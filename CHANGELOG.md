@@ -22,7 +22,10 @@
   (`nprobe=None`) compares each cell's bound with the k-th best allowed row, so under a narrow filter it
   probes further and still returns `k` rows; a fixed `nprobe` can return fewer, padded with `-1` / `NaN`.
   `delete` marks rows so no later search returns them; the codes stay in place. `stats()` reports `n_live`.
-- Still open in #380: a filter in the sharded search, IVF add and save, and `WHERE` in `tqp query`.
+- **`tqp query` takes `WHERE id IN (...)`.** It restricts the search to the listed ids, and is the only
+  `WHERE` (an index stores no other columns). A plan for a filtered statement warns that the calibration
+  sweep was measured without a filter, so its predicted recall does not cover the filter.
+- Still open in #380: a filter in the sharded search, and IVF add and save.
 
 ### 2026-12-21: red-team fixes, first batch (tracking issue #384)
 - **One search contract** (#345, #351, #353). Every index refuses `k < 1`, a non-integer `k`, a negative

@@ -13,18 +13,22 @@ Three verbs, one lifecycle (the PostgreSQL analogy made literal):
       -> the planner reads the catalog and picks the cheapest operating point
          whose *measured* recall meets the target; prints plan + prediction.
 
-  SELECT id, score FROM 'path' ORDER BY COSINE(:q) LIMIT 10
-      WITH (RECALL >= 0.95[, CERTIFY])
+  SELECT id, score FROM 'path' [WHERE id IN (3, 17, 42)]
+      ORDER BY COSINE(:q) LIMIT 10 WITH (RECALL >= 0.95[, CERTIFY])
       -> executes the plan against the index (queries bound via --queries);
          CERTIFY attaches the index's rank certificate to the result doc.
+         WHERE id IN (...) restricts the search to those ids.
 
 Honesty boundary (adopted from OpenVector Bench WP5-lite, results/WP5LITE_RESULT.md
 in that repository): geometry descriptors do NOT yet predict recall-cost behaviour,
 so the planner is strictly *calibration-based* — every prediction traces to a
 measured sweep on this index; the geometry block is advisory context only.
 
-The dialect is intentionally minimal: one statement shape, no WHERE (TQE rows
-carry no payloads), no joins, no general SQL.
+The dialect is intentionally minimal: one statement shape, no joins, no general
+SQL. The only WHERE is ``id IN (...)``: TQE rows carry no payloads, so the ids
+to search come from wherever the payloads live. The calibration sweep is
+measured without a filter, so a plan for a filtered statement says that its
+recall prediction does not cover the filter.
 """
 
 from __future__ import annotations
@@ -80,6 +84,7 @@ class SelectStmt:
     limit: int = 10
     options: dict = field(default_factory=dict)  # RECALL/RERANK/CERTIFY/...
     explain: bool = False
+    where_ids: list[int] | None = None  # WHERE id IN (...); None = no filter
 
 
 @dataclass
@@ -206,10 +211,10 @@ class _Parser:
         self._expect_word("FROM")
         index = self._path()
         simfn, limit = "COSINE", 10
+        where_ids = None
         if self._peek()[1].upper() == "WHERE":
-            raise QuerySyntaxError(
-                "WHERE is not supported: TQE indexes carry no row payloads to filter on"
-            )
+            self._next()
+            where_ids = self._where_ids()
         if self._peek()[1].upper() == "ORDER":
             self._next()
             self._expect_word("BY")
@@ -235,7 +240,40 @@ class _Parser:
             limit=limit,
             options=self._with_options(),
             explain=explain,
+            where_ids=where_ids,
         )
+
+    def _where_ids(self) -> list[int]:
+        """``id IN ( n [, n ...] )`` after WHERE. Nothing else can be filtered
+        on: a TQE index stores ids and vectors, no other columns."""
+        only = (
+            "the only WHERE is id IN (n, ...): TQE indexes carry no row payloads "
+            "to filter on"
+        )
+        kind, val, pos = self._next()
+        if kind != "word" or val.upper() != "ID":
+            raise QuerySyntaxError(f"{only}; got {val!r} at position {pos}")
+        kind, val, pos = self._next()
+        if kind != "word" or val.upper() != "IN":
+            raise QuerySyntaxError(f"{only}; got {val!r} at position {pos}")
+        self._expect_op("(")
+        ids: list[int] = []
+        while True:
+            kind, val, pos = self._next()
+            if kind != "num" or "." in val:
+                raise QuerySyntaxError(
+                    f"id IN (...) expects non-negative integers; got {val!r} at "
+                    f"position {pos}"
+                )
+            ids.append(int(val))
+            kind, val, pos = self._next()
+            if kind == "op" and val == ",":
+                continue
+            if kind == "op" and val == ")":
+                return ids
+            raise QuerySyntaxError(
+                f"expected ',' or ')' at position {pos}, got {val!r}"
+            )
 
 
 def parse(text: str):
@@ -434,6 +472,13 @@ def plan_from_catalog(catalog: dict, stmt: SelectStmt) -> dict:
     }
 
 
+#: Said wherever a filtered statement carries a recall prediction.
+FILTER_NOTE = (
+    "the calibration sweep was measured without a filter: the predicted recall "
+    "does not cover WHERE id IN (...)"
+)
+
+
 def explain(stmt: SelectStmt, catalog: dict) -> dict:
     plan = plan_from_catalog(catalog, stmt)
     doc = {
@@ -463,6 +508,10 @@ def explain(stmt: SelectStmt, catalog: dict) -> dict:
                 stmt.limit
             )
         ]
+    if stmt.where_ids is not None:
+        doc["statement"]["where_ids"] = len(set(stmt.where_ids))
+        if plan.get("predicted") is not None:
+            doc.setdefault("warnings", []).append(FILTER_NOTE)
     metric = catalog.get("metric")
     want = {"COSINE": "cosine", "DOT": "inner_product", "L2": "l2"}[stmt.simfn]
     if metric and metric != want:
@@ -496,7 +545,9 @@ def execute(stmt: SelectStmt, queries, catalog: dict | None) -> dict:
     idx = TQEIndex.open(stmt.index)
     q = np.asarray(queries, dtype=np.float32)
     t0 = time.perf_counter()
-    ids, scores = idx.search(q, k=stmt.limit, rerank=plan["rerank"])
+    ids, scores = idx.search(
+        q, k=stmt.limit, rerank=plan["rerank"], filter=stmt.where_ids
+    )
     elapsed = time.perf_counter() - t0
     results = []
     for i, (row, srow) in enumerate(zip(ids, scores)):
@@ -515,6 +566,10 @@ def execute(stmt: SelectStmt, queries, catalog: dict | None) -> dict:
         "mean_latency_us": 1e6 * elapsed / max(len(q), 1),
         "results": results,
     }
+    if stmt.where_ids is not None:
+        doc["statement"]["where_ids"] = len(set(stmt.where_ids))
+        if plan.get("predicted") is not None:
+            doc["warnings"] = [FILTER_NOTE]
     if stmt.options.get("CERTIFY"):
         cert = idx.certify()
         doc["certificate"] = cert.as_dict()

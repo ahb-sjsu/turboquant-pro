@@ -57,7 +57,12 @@ def test_parse_keywords_case_insensitive():
     "bad",
     [
         "SELECT * FROM x.tqe",  # only id, score are selectable
-        "SELECT id FROM x.tqe WHERE a = 1",  # WHERE unsupported, clear error
+        "SELECT id FROM x.tqe WHERE a = 1",  # the only WHERE is id IN (...)
+        "SELECT id FROM x.tqe WHERE id = 1",
+        "SELECT id FROM x.tqe WHERE id IN ()",
+        "SELECT id FROM x.tqe WHERE id IN (1, 2.5)",
+        "SELECT id FROM x.tqe WHERE id IN (1, 2",
+        "SELECT id FROM x.tqe WHERE id IN (1 2)",
         "SELECT id FROM x.tqe ORDER BY COSINE(q)",  # placeholder must be :q
         "SELECT id FROM x.tqe LIMIT 2.5",  # integer limit
         "DELETE FROM x.tqe",  # unknown verb
@@ -134,6 +139,46 @@ def test_select_executes_plan_and_shapes_columns(small_index):
     first = doc["results"][0]
     assert len(first["ids"]) == 5 and len(first["scores"]) == 5
     assert doc["plan"]["rerank"] >= 0 and "calibration" in doc["plan"]["chosen_by"]
+
+
+def test_parse_where_id_in():
+    s = parse("SELECT id FROM 'x.tqe' WHERE id IN (3, 17, 42) ORDER BY COSINE(:q)")
+    assert s.where_ids == [3, 17, 42] and s.simfn == "COSINE" and s.limit == 10
+    assert parse("select id from x.tqe where id in (5) limit 2").where_ids == [5]
+    assert parse("SELECT id FROM x.tqe LIMIT 2").where_ids is None
+
+
+def test_select_where_id_in_restricts_the_results(small_index):
+    path, x, q = small_index
+    allowed = list(range(0, 600, 7))
+    inlist = ", ".join(str(i) for i in allowed)
+    stmt = parse(f"SELECT id, score FROM '{path}' WHERE id IN ({inlist}) LIMIT 5")
+    doc = execute(stmt, q, None)
+    assert doc["statement"]["where_ids"] == len(allowed)
+    assert "warnings" not in doc  # no recall prediction was made
+    for r in doc["results"]:
+        assert len(r["ids"]) == 5 and set(r["ids"]) <= set(allowed)
+    # fewer ids than LIMIT: every one of them comes back, nothing else
+    doc = execute(parse(f"SELECT id FROM '{path}' WHERE id IN (4, 9) LIMIT 5"), q, None)
+    assert all(sorted(r["ids"]) == [4, 9] for r in doc["results"])
+
+
+def test_filtered_plan_says_the_prediction_does_not_cover_the_filter(small_index):
+    path, _, q = small_index
+    catalog = json.load(open(catalog_path(path), encoding="utf-8"))
+    text = (
+        f"SELECT id FROM '{path}' WHERE id IN (1, 2, 3) LIMIT 10 WITH (RECALL >= 0.9)"
+    )
+    plan_doc = explain(parse("EXPLAIN " + text), catalog)
+    assert any("without a filter" in w for w in plan_doc["warnings"])
+    assert plan_doc["statement"]["where_ids"] == 3
+    run_doc = execute(parse(text), q, catalog)
+    assert any("without a filter" in w for w in run_doc["warnings"])
+    # an unfiltered statement carries no such warning
+    plain = explain(
+        parse(f"EXPLAIN SELECT id FROM '{path}' LIMIT 10 WITH (RECALL >= 0.9)"), catalog
+    )
+    assert not any("without a filter" in w for w in plain.get("warnings", []))
 
 
 def test_select_recall_without_catalog_raises(small_index, tmp_path):
