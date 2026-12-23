@@ -962,37 +962,17 @@ class TQEIndex:
         if filter is None:
             return np.asarray(self._tomb, dtype=np.uint8) if n_dead else None
         n = int(self._adc.size)
-        if isinstance(filter, (str, bytes)):
-            raise ValueError("filter must be integer ids or a boolean array")
-        try:
-            f = filter if isinstance(filter, np.ndarray) else np.asarray(list(filter))
-        except TypeError:
-            raise ValueError(
-                "filter must be an iterable of integer ids or a boolean array "
-                "over the stored rows"
-            ) from None
-        if f.dtype == np.bool_:
-            if f.shape != (n,):
-                raise ValueError(
-                    f"a boolean filter needs one entry per stored row, ({n},); "
-                    f"got shape {tuple(f.shape)}"
-                )
+        kind, f = _args.as_row_filter(filter, n)
+        if kind == "mask":
             skip = (~f).astype(np.uint8)
+        elif self._id_pos is None:  # memory-mapped: no id dictionary is built
+            skip = (~np.isin(np.asarray(self._ids), f)).astype(np.uint8)
         else:
-            if f.ndim != 1 or (f.size and f.dtype.kind not in "iu"):
-                raise ValueError(
-                    "filter must be a 1-D sequence of integer ids or a boolean "
-                    f"array over the stored rows; got dtype {f.dtype}, "
-                    f"shape {tuple(f.shape)}"
-                )
-            if self._id_pos is None:  # memory-mapped: no id dictionary is built
-                skip = (~np.isin(np.asarray(self._ids), f)).astype(np.uint8)
-            else:
-                skip = np.ones(n, dtype=np.uint8)
-                get = self._id_pos.get
-                pos = [p for p in (get(int(i)) for i in f.tolist()) if p is not None]
-                if pos:
-                    skip[np.asarray(pos, dtype=np.int64)] = 0
+            skip = np.ones(n, dtype=np.uint8)
+            get = self._id_pos.get
+            pos = [p for p in (get(i) for i in f.tolist()) if p is not None]
+            if pos:
+                skip[np.asarray(pos, dtype=np.int64)] = 0
         if n_dead:
             skip |= np.asarray(self._tomb, dtype=np.uint8)
         return skip

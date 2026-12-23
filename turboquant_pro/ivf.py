@@ -344,6 +344,8 @@ class IVFIndex:
         self._originals = originals
         self._residual = bool(residual)
         self._n = int(len(members))
+        self._dead: np.ndarray | None = None  # uint8 per position; 1 = deleted
+        self._pos_of: np.ndarray | None = None  # position of each original row
         self.last_scorer: dict | None = None  # the last search's scorer provenance
 
     # ------------------------------------------------------------------ #
@@ -571,8 +573,19 @@ class IVFIndex:
         max_cells: int | None = None,
         return_stats: bool = False,
         mode: str | None = None,
+        filter=None,
     ):
         """Top-``k`` per query; see the class docstring for ``nprobe`` and ``bound``.
+
+        ``filter`` restricts the search to a set of rows: the row numbers that
+        may be returned (any iterable of ints; numbers outside the index are
+        ignored) or a boolean array with one entry per row. The scan leaves out
+        the other rows, and rows removed with :meth:`delete`, before it keeps
+        its top candidates. The adaptive stop then compares each cell's bound
+        with the k-th best *allowed* row, so a narrow filter probes more cells
+        instead of returning fewer rows; with a fixed ``nprobe`` the probed
+        cells may hold fewer than ``k`` allowed rows, and the missing slots are
+        ``-1`` / ``NaN``.
 
         ``mode`` chooses the scan's scorer as in :meth:`ADCIndex.search`
         (``"exact"`` the numpy reference, ``"fast"`` the kernel where it can
@@ -600,6 +613,7 @@ class IVFIndex:
         mode = _scorer.resolve_mode(mode, False)
         q = _args.as_queries(queries, self._adc.input_dim)
         nq = len(q)
+        skip = self._skip_mask(filter)
         tr = _trace.begin(
             "IVFIndex.search",
             q,
@@ -628,7 +642,12 @@ class IVFIndex:
             p = min(int(nprobe), cap)
             probes = order[:, :p].astype(np.int32)
             pos, sc = self._adc.search_chunks(
-                q_rot, probes, np.take_along_axis(biases, probes, axis=1), kk, mode=mode
+                q_rot,
+                probes,
+                np.take_along_axis(biases, probes, axis=1),
+                kk,
+                mode=mode,
+                skip=skip,
             )
             probed = [p] * nq
         else:
@@ -637,7 +656,7 @@ class IVFIndex:
             probed = []
             for i in range(nq):
                 pos[i], sc[i], m = self._probe_adaptive(
-                    q_rot[i], order[i], ub[i], biases[i], kk, cap, mode
+                    q_rot[i], order[i], ub[i], biases[i], kk, cap, mode, skip
                 )
                 probed.append(m)
         counts = np.diff(self._offsets)
@@ -684,7 +703,9 @@ class IVFIndex:
             return ids, scores, stats
         return ids, scores
 
-    def _probe_adaptive(self, q_rot_i, order, ub, biases, kk, cap, mode=None):
+    def _probe_adaptive(
+        self, q_rot_i, order, ub, biases, kk, cap, mode=None, skip=None
+    ):
         """Best-first probing for one query in growing rounds: the probed prefix of
         ``order`` doubles until the next cell's bound cannot beat the incumbent
         k-th score (or ``cap`` cells are probed). Returns (positions, scores, cells)."""
@@ -694,13 +715,74 @@ class IVFIndex:
             m = min(m, cap)
             probes = order[None, :m].astype(np.int32)
             pos, sc = self._adc.search_chunks(
-                q_rot_i[None, :], probes, biases[None, order[:m]], kk, mode=mode
+                q_rot_i[None, :],
+                probes,
+                biases[None, order[:m]],
+                kk,
+                mode=mode,
+                skip=skip,
             )
             filled = int((pos[0] >= 0).sum())
             kth = float(sc[0, kk - 1]) if filled >= kk else -np.inf
             if m >= cap or ub[order[m]] <= kth:
                 return pos[0], sc[0], m
             m *= 2
+
+    # ------------------------------------------------------------------ #
+    # Deletes and filters                                                #
+    # ------------------------------------------------------------------ #
+    def _positions(self, rows: np.ndarray) -> np.ndarray:
+        """Scan positions of the original row numbers ``rows`` (all in range)."""
+        if self._pos_of is None:
+            pos_of = np.empty(self._n, dtype=np.int64)
+            pos_of[self._members] = np.arange(self._n, dtype=np.int64)
+            self._pos_of = pos_of
+        return self._pos_of[rows]
+
+    def delete(self, rows) -> int:
+        """Remove rows, by their row number in the corpus the index was built
+        from, from every later search. Returns how many were newly deleted;
+        row numbers outside the index are ignored. The codes stay in place (the
+        scan skips them), so memory is not reclaimed and a rebuild is the way
+        to shrink the index."""
+        r = np.atleast_1d(np.asarray(rows))
+        if r.size == 0:
+            return 0
+        if r.ndim != 1 or r.dtype.kind not in "iu":
+            raise ValueError(
+                f"delete takes integer row numbers; got dtype {r.dtype}, "
+                f"shape {tuple(r.shape)}"
+            )
+        r = np.unique(r.astype(np.int64))
+        r = r[(r >= 0) & (r < self._n)]
+        if self._dead is None:
+            self._dead = np.zeros(self._n, dtype=np.uint8)
+        pos = self._positions(r)
+        newly = int((self._dead[pos] == 0).sum())
+        self._dead[pos] = 1
+        return newly
+
+    @property
+    def n_live(self) -> int:
+        """Rows a search can still return."""
+        return self._n - (0 if self._dead is None else int(self._dead.sum()))
+
+    def _skip_mask(self, filter) -> np.ndarray | None:
+        """One uint8 per scan position, nonzero where a search must not return
+        the row: deleted, or outside ``filter``. ``None`` when every row
+        qualifies."""
+        if filter is None:
+            return self._dead
+        kind, f = _args.as_row_filter(filter, self._n)
+        if kind == "mask":
+            allowed = f
+        else:
+            allowed = np.zeros(self._n, dtype=bool)
+            allowed[f[(f >= 0) & (f < self._n)]] = True
+        skip = np.ascontiguousarray(~allowed[self._members], dtype=np.uint8)
+        if self._dead is not None:
+            skip |= self._dead
+        return skip
 
     def _rerank(self, ids, q, k):
         # ids are rows of the originals, so the flat index's metric-exact rerank
@@ -727,6 +809,7 @@ class IVFIndex:
         counts = np.diff(self._offsets)
         return {
             "n_rows": int(self._n),
+            "n_live": int(self.n_live),
             "nlist": int(len(self._c)),
             "dim_coarse": int(self._c.shape[1]),
             "residual": self._residual,

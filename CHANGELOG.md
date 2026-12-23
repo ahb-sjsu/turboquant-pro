@@ -17,8 +17,12 @@
 - **Kernel version 5.** `adc_scan.search_chunks` takes `skip`. A kernel built from an earlier source is
   refused with a message that says to rebuild it (`python -m turboquant_pro._adc`); until then searches run
   on the numpy reference and warn.
-- Still open in #380: a filter in the IVF and sharded searches, IVF add/delete/save, and `WHERE` in
-  `tqp query`.
+- **`IVFIndex.search(..., filter=...)` and `IVFIndex.delete(rows)`.** The IVF search takes the same filter
+  (row numbers or a boolean array) and skips filtered-out and deleted rows in the scan. The adaptive stop
+  (`nprobe=None`) compares each cell's bound with the k-th best allowed row, so under a narrow filter it
+  probes further and still returns `k` rows; a fixed `nprobe` can return fewer, padded with `-1` / `NaN`.
+  `delete` marks rows so no later search returns them; the codes stay in place. `stats()` reports `n_live`.
+- Still open in #380: a filter in the sharded search, IVF add and save, and `WHERE` in `tqp query`.
 
 ### 2026-12-21: red-team fixes, first batch (tracking issue #384)
 - **One search contract** (#345, #351, #353). Every index refuses `k < 1`, a non-integer `k`, a negative

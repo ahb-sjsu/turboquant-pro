@@ -287,3 +287,101 @@ def test_kernel_refuses_a_short_mask(corpus):
     biases = np.broadcast_to(qbias[:, None], (2, nc))
     with pytest.raises(ValueError, match="skip"):
         ix.search_chunks(q_rot, probes, biases, 5, skip=np.zeros(N - 1, dtype=np.uint8))
+
+
+# --------------------------------------------------------------------------- #
+# IVFIndex: filter and delete                                                 #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture(scope="module")
+def ivf_corpus():
+    return _corpus(4000, seed=5)
+
+
+def _ivf(ivf_corpus):
+    from turboquant_pro import IVFIndex
+
+    return IVFIndex.create(ivf_corpus, output_dim=OUT, bits=4)
+
+
+@pytest.mark.parametrize("mode", ["exact", "fast"])
+def test_ivf_filter_is_the_unfiltered_ranking_restricted(ivf_corpus, mode):
+    ivf = _ivf(ivf_corpus)
+    n, nlist = len(ivf_corpus), ivf.stats()["nlist"]
+    q = ivf_corpus[:25]
+    allowed = np.zeros(n, dtype=bool)
+    allowed[::4] = True
+    full, _ = ivf.search(q, k=n, nprobe=nlist, mode=mode)
+    got, sc = ivf.search(q, k=10, nprobe=nlist, mode=mode, filter=allowed)
+    np.testing.assert_array_equal(got, _restricted(full, ~allowed, 10))
+    assert np.isfinite(sc).all()
+    by_ids, _ = ivf.search(
+        q, k=10, nprobe=nlist, mode=mode, filter=np.flatnonzero(allowed)
+    )
+    np.testing.assert_array_equal(got, by_ids)
+
+
+def test_ivf_adaptive_stop_fills_k_under_a_narrow_filter(ivf_corpus):
+    ivf = _ivf(ivf_corpus)
+    n, nlist = len(ivf_corpus), ivf.stats()["nlist"]
+    q = ivf_corpus[:25]
+    allowed = np.arange(0, n, 40)  # 100 rows of 4,000
+    ref, _ = ivf.search(q, k=10, nprobe=nlist, mode="exact", filter=allowed)
+    got, sc = ivf.search(
+        q, k=10, nprobe=None, bound="admissible", mode="exact", filter=allowed
+    )
+    assert (got >= 0).all() and set(got.ravel().tolist()) <= set(allowed.tolist())
+    overlap = np.mean([len(set(a) & set(b)) / 10 for a, b in zip(got, ref)])
+    assert overlap > 0.99
+    # Under the weighted bound the stop compares each cell's bound with the
+    # k-th best allowed row, which a filter can only lower: the filtered search
+    # probes at least as many cells as the unfiltered one, and still fills k.
+    w = {"nprobe": None, "bound": "weighted", "radius_scale": 0.5, "mode": "exact"}
+    wgot, _, filtered = ivf.search(q, k=10, filter=allowed, return_stats=True, **w)
+    _, _, plain = ivf.search(q, k=10, return_stats=True, **w)
+    assert (wgot >= 0).all() and set(wgot.ravel().tolist()) <= set(allowed.tolist())
+    for f, p in zip(filtered, plain):
+        assert f.cells_probed >= p.cells_probed
+    assert sum(f.cells_probed for f in filtered) > sum(p.cells_probed for p in plain)
+
+
+def test_ivf_delete_removes_rows_from_every_search(ivf_corpus):
+    ivf = _ivf(ivf_corpus)
+    n, nlist = len(ivf_corpus), ivf.stats()["nlist"]
+    q = ivf_corpus[:30]
+    before, _ = ivf.search(q, k=5, nprobe=nlist)
+    victims = np.unique(before.ravel())
+    assert ivf.delete(victims) == len(victims)
+    assert ivf.delete(victims) == 0  # already gone
+    assert ivf.delete([-1, n, n + 5]) == 0  # outside the index
+    assert ivf.n_live == n - len(victims) == ivf.stats()["n_live"]
+    for kw in ({"nprobe": nlist}, {"nprobe": 4}, {"nprobe": None}):
+        for mode in ("exact", "fast"):
+            got, _ = ivf.search(q, k=10, mode=mode, **kw)
+            assert not (set(got.ravel().tolist()) & set(victims.tolist()))
+    # with rerank against the originals too
+    got, _ = ivf.search(q, k=5, nprobe=nlist, rerank=4)
+    assert not (set(got.ravel().tolist()) & set(victims.tolist()))
+    assert (got >= 0).all()
+
+
+def test_ivf_filter_and_delete_combine(ivf_corpus):
+    ivf = _ivf(ivf_corpus)
+    n, nlist = len(ivf_corpus), ivf.stats()["nlist"]
+    allowed = np.arange(0, n, 2)
+    dead = np.arange(0, n, 6)
+    ivf.delete(dead)
+    got, _ = ivf.search(ivf_corpus[:20], k=10, nprobe=nlist, filter=allowed)
+    got = set(got.ravel().tolist())
+    assert got <= set(allowed.tolist()) and not (got & set(dead.tolist()))
+
+
+def test_ivf_bad_filter_and_delete_arguments_are_refused(ivf_corpus):
+    ivf = _ivf(ivf_corpus)
+    with pytest.raises(ValueError):
+        ivf.search(ivf_corpus[:2], k=3, nprobe=2, filter=np.zeros(7, dtype=bool))
+    with pytest.raises(ValueError):
+        ivf.search(ivf_corpus[:2], k=3, nprobe=2, filter=[0.5, 1.5])
+    with pytest.raises(ValueError):
+        ivf.delete([0.5])

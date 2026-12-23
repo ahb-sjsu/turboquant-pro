@@ -60,6 +60,36 @@ def as_queries(queries, dim: int) -> np.ndarray:
     return q
 
 
+def as_row_filter(filter, n_rows: int):
+    """A search filter as ``("mask", bool array of n_rows)`` or ``("ids", int64
+    array)``.
+
+    A filter names the rows a search may return: a boolean array with one entry
+    per stored row, or an iterable of integer ids. Anything else is refused."""
+    if isinstance(filter, (str, bytes)):
+        raise ValueError("filter must be integer ids or a boolean array")
+    try:
+        f = filter if isinstance(filter, np.ndarray) else np.asarray(list(filter))
+    except TypeError:
+        raise ValueError(
+            "filter must be an iterable of integer ids or a boolean array over "
+            "the stored rows"
+        ) from None
+    if f.dtype == np.bool_:
+        if f.shape != (n_rows,):
+            raise ValueError(
+                f"a boolean filter needs one entry per stored row, ({n_rows},); "
+                f"got shape {tuple(f.shape)}"
+            )
+        return "mask", f
+    if f.ndim != 1 or (f.size and f.dtype.kind not in "iu"):
+        raise ValueError(
+            "filter must be a 1-D sequence of integer ids or a boolean array "
+            f"over the stored rows; got dtype {f.dtype}, shape {tuple(f.shape)}"
+        )
+    return "ids", f.astype(np.int64)
+
+
 def pad_results(ids: np.ndarray, scores: np.ndarray, k: int):
     """``(ids, scores)`` cut or padded to ``k`` columns; empty slots -1 / NaN."""
     ids = np.asarray(ids, dtype=np.int64)
