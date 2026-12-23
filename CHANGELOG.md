@@ -41,7 +41,19 @@
 - **`ShardedIndex.search(..., filter=ids)`.** Every shard leaves the rows outside `ids` out of its own scan,
   in the flat fan-out and in the IVF fan-out (also with `workers > 1`). A boolean mask is refused: a sharded
   index has no single row order to lay one over.
-- Still open in #380: adding rows to an IVF index and saving one.
+- **`IVFIndex.add(rows)`** adds rows to a built index and returns their row numbers. Each row goes to its
+  nearest existing cell and is coded as the build codes it; the projection and the cells are not refitted.
+  An index built on part of a corpus and then given the rest equals, bit for bit when the batches match, the
+  index built on all of it with the same projection and training rows (the test checks exactly that).
+  Rows from a different distribution fill few cells and widen their bounds, and a rebuild is then the fix.
+- **`IVFIndex.save(path)` and `IVFIndex.open(path)`.** One `.npz` file holds the projection, the cells, the
+  codes, the deletions and, unless `originals=False`, the original rows a rerank needs. It is written
+  atomically, holds numeric arrays only and is read without pickle. `open` checks every array against the
+  others (shapes, cell boundaries, row numbers each exactly once, code range, finite norms) and refuses a
+  file that does not fit with a `ValueError`. The layout is experimental, like the class: it is not the
+  `.tqe` container and a later version may not read it.
+- Still open in #380: adding rows to a `ShardedIndex` after it is built. No timing of filtered or
+  post-delete search has been taken.
 
 ### 2026-12-21: red-team fixes, first batch (tracking issue #384)
 - **One search contract** (#345, #351, #353). Every index refuses `k < 1`, a non-integer `k`, a negative

@@ -626,6 +626,49 @@ class ADCIndex:
         self._freq_key = None
         return self
 
+    def extend_chunk(
+        self,
+        chunk: int,
+        codes: np.ndarray,
+        cnorm: np.ndarray,
+        vrnorm: np.ndarray,
+        segw: np.ndarray | None = None,
+    ) -> None:
+        """Append coded rows to the end of chunk ``chunk``. The chunk is packed
+        again, and the scan positions of every later chunk move up by the number
+        of rows added. Only for an index whose every chunk came from
+        :meth:`add_coded` (one norm part per chunk)."""
+        if not 0 <= chunk < len(self._chunks):
+            raise IndexError(f"no chunk {chunk} in an index of {len(self._chunks)}")
+        if len(self._cnorm_parts.parts) != len(self._chunks):
+            raise ValueError("extend_chunk needs one norm part per chunk")
+        codes = np.asarray(codes, dtype=np.uint8)
+        if codes.ndim != 2 or codes.shape[1] != self.dim:
+            raise ValueError(f"codes must be (n, {self.dim}), got {codes.shape}")
+        n = len(codes)
+        if len(cnorm) != n or len(vrnorm) != n:
+            raise ValueError("cnorm and vrnorm must have one entry per row")
+        if (segw is None) != (self._coder.nseg == 1):
+            raise ValueError("segment weights are required exactly when segmented")
+        if n == 0:
+            return
+        old = self._chunks[chunk]
+        if old.n:
+            codes = np.concatenate([np.asarray(old.codes, dtype=np.uint8), codes])
+        self._chunks[chunk] = self._store(np.ascontiguousarray(codes))
+        for parts, new in (
+            (self._cnorm_parts, cnorm),
+            (self._vrnorm_parts, vrnorm),
+            (self._segw_parts, segw),
+        ):
+            if new is None:
+                continue
+            parts.parts[chunk] = np.concatenate(
+                [parts.parts[chunk], np.asarray(new, dtype=np.float32)]
+            )
+            parts._cat = None
+        self._freq_key = None
+
     # ------------------------------------------------------------------ #
     # Search                                                             #
     # ------------------------------------------------------------------ #

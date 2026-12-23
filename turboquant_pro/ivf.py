@@ -35,12 +35,16 @@ sharded IVF path (``sharded_index.py``) build on the functions below.
 
 from __future__ import annotations
 
+import io
+import json
+import zipfile
 from dataclasses import dataclass
 
 import numpy as np
 
 from . import _args
 from . import scorer as _scorer
+from ._atomic import atomic_open
 from .adc_index import ADCIndex, _normalize
 from .metrics import COSINE
 from .pca import PCAMatryoshka
@@ -300,6 +304,40 @@ def _assign_points(x: np.ndarray, c: np.ndarray, block: int = 100_000) -> np.nda
     return out
 
 
+def _code_cell(adc, sub: np.ndarray, centroid: np.ndarray, residual: bool):
+    """Code the rows ``sub`` (PCA coordinates) of one cell.
+
+    Returns ``(codes, cnorm, vrnorm, segw, radius, ang)``: the stored arrays, the
+    largest distance the cell's bound needs for these rows and their largest
+    angle to the centroid direction."""
+    if residual:
+        codes, cnorm, vrnorm, segw = adc.encode_residuals(sub, centroid)
+    else:
+        cnorm = np.linalg.norm(sub, axis=1).astype(np.float32)
+        codes, segw, cc = adc._coder.encode(sub / np.maximum(cnorm[:, None], 1e-30))
+        vrnorm = adc._recon_inverse_norm(cc, cnorm)
+    r = float(np.linalg.norm(sub - centroid, axis=1).max())
+    if not residual:  # the bound then needs ||x_p|| itself
+        r += float(np.linalg.norm(centroid))
+    c_unit = centroid / np.maximum(np.linalg.norm(centroid, keepdims=True), 1e-30)
+    u = sub / np.maximum(np.linalg.norm(sub, axis=1, keepdims=True), 1e-30)
+    ang = float(np.arccos(np.clip(u @ c_unit, -1.0, 1.0)).max())
+    return codes, cnorm, vrnorm, segw, r, ang
+
+
+#: Name and version of the file :meth:`IVFIndex.save` writes.
+IVF_FILE_FORMAT = "tqp-ivf"
+IVF_FILE_VERSION = 1
+
+
+#: What reading a damaged or foreign file can raise.
+_READ_ERRORS = (OSError, ValueError, EOFError, KeyError, TypeError, zipfile.BadZipFile)
+
+
+def _bad_file(why: str) -> ValueError:
+    return ValueError(f"not a valid IVF index file: {why}")
+
+
 class IVFIndex:
     """Coarse-partitioned ADC index on the v3 scan: every cell is one chunk.
 
@@ -346,6 +384,7 @@ class IVFIndex:
         self._n = int(len(members))
         self._dead: np.ndarray | None = None  # uint8 per position; 1 = deleted
         self._pos_of: np.ndarray | None = None  # position of each original row
+        self._recipe: dict | None = None  # bits / bit_schedule / seed, for save
         self.last_scorer: dict | None = None  # the last search's scorer provenance
 
     # ------------------------------------------------------------------ #
@@ -451,9 +490,6 @@ class IVFIndex:
         ang = np.zeros(nlist, dtype=np.float32)
         vr_lo = np.full(nlist, np.inf, dtype=np.float32)
         vr_hi = np.full(nlist, -np.inf, dtype=np.float32)
-        c_unit = centroids / np.maximum(
-            np.linalg.norm(centroids, axis=1, keepdims=True), 1e-30
-        )
         s = 0
         for rows in blocks():
             xp = adc.project(rows)
@@ -464,30 +500,18 @@ class IVFIndex:
                 sel = order[bounds[c] : bounds[c + 1]]
                 if not len(sel):
                     continue
-                sub = xp[sel]
-                if residual:
-                    codes, cnorm, vrnorm, segw = adc.encode_residuals(sub, centroids[c])
-                else:
-                    cnorm = np.linalg.norm(sub, axis=1).astype(np.float32)
-                    codes, segw, cc = adc._coder.encode(
-                        sub / np.maximum(cnorm[:, None], 1e-30)
-                    )
-                    vrnorm = adc._recon_inverse_norm(cc, cnorm)
+                codes, cnorm, vrnorm, segw, r, a_max = _code_cell(
+                    adc, xp[sel], centroids[c], residual
+                )
                 buf_codes[c].append(codes)
                 buf_cnorm[c].append(cnorm)
                 buf_vr[c].append(vrnorm)
                 if segw is not None:
                     buf_segw[c].append(segw)
-                r = float(np.linalg.norm(sub - centroids[c], axis=1).max())
-                if not residual:  # the bound then needs ||x_p|| itself
-                    r += float(np.linalg.norm(centroids[c]))
                 radius[c] = max(radius[c], r)
                 vr_lo[c] = min(vr_lo[c], float(vrnorm.min()))
                 vr_hi[c] = max(vr_hi[c], float(vrnorm.max()))
-                u = sub / np.maximum(np.linalg.norm(sub, axis=1, keepdims=True), 1e-30)
-                ang[c] = max(
-                    ang[c], float(np.arccos(np.clip(u @ c_unit[c], -1.0, 1.0)).max())
-                )
+                ang[c] = max(ang[c], a_max)
             s += len(xp)
         # members must list rows in the order the buffers hold them: block order
         # within a cell, which is what the stable argsort of ``assign`` gives
@@ -520,9 +544,19 @@ class IVFIndex:
             ],
             axis=1,
         )
-        return cls(
+        ivf = cls(
             adc, centroids, members, offsets, radius, vr_range, ang, None, residual
         )
+        ivf._recipe = {
+            "bits": None if bit_schedule is not None else int(bits),
+            "bit_schedule": (
+                None
+                if bit_schedule is None
+                else [[int(n_), int(b_)] for n_, b_ in bit_schedule]
+            ),
+            "seed": int(seed),
+        }
+        return ivf
 
     # ------------------------------------------------------------------ #
     # Search                                                             #
@@ -727,6 +761,286 @@ class IVFIndex:
             if m >= cap or ub[order[m]] <= kth:
                 return pos[0], sc[0], m
             m *= 2
+
+    # ------------------------------------------------------------------ #
+    # Adding rows                                                        #
+    # ------------------------------------------------------------------ #
+    def add(self, embeddings: np.ndarray, *, block: int = 100_000) -> np.ndarray:
+        """Add rows to a built index. Returns their row numbers, which continue
+        from the rows already there (``n_rows``, ``n_rows + 1``, ...).
+
+        Each row goes to its nearest existing cell and is coded the way the
+        build codes a row. The projection and the cells are **not** refitted,
+        so an index built on a set of rows and then given more is the index
+        that the same projection and the same training rows give when built
+        on all of them (the stored norms can differ in their last digit when
+        the rows arrive in different batches). Rows that follow a different
+        distribution from the training rows fill a few cells and widen their
+        bounds; rebuild
+        when that happens. Every cell that receives a row is packed again, so
+        one call with many rows costs less than many calls with one. Kept
+        originals (``keep_originals=True``) are copied to make room.
+        """
+        adc = self._adc
+        x = np.asarray(embeddings, dtype=np.float32)
+        if x.ndim != 2 or x.shape[1] != adc.input_dim:
+            raise ValueError(
+                f"embeddings must be (n, {adc.input_dim}), got {tuple(x.shape)}"
+            )
+        m = len(x)
+        if m == 0:
+            return np.empty(0, dtype=np.int64)
+        if not np.isfinite(x).all():
+            raise ValueError("embeddings must be finite (found NaN or infinity)")
+        nlist = len(self._c)
+        xp = adc.project(x)
+        a = _assign_points(xp, self._c, block)
+        order = np.argsort(a, kind="stable")
+        bounds = np.searchsorted(a[order], np.arange(nlist + 1))
+        new_rows = np.arange(self._n, self._n + m, dtype=np.int64)
+        counts = np.diff(self._offsets)
+        members, dead = [], []
+        for c in range(nlist):
+            s, e = int(self._offsets[c]), int(self._offsets[c + 1])
+            members.append(self._members[s:e])
+            if self._dead is not None:
+                dead.append(self._dead[s:e])
+            sel = order[bounds[c] : bounds[c + 1]]
+            if not len(sel):
+                continue
+            codes, cnorm, vrnorm, segw, r, ang = _code_cell(
+                adc, xp[sel], self._c[c], self._residual
+            )
+            adc.extend_chunk(c, codes, cnorm, vrnorm, segw)
+            members.append(new_rows[sel])
+            if self._dead is not None:
+                dead.append(np.zeros(len(sel), dtype=np.uint8))
+            self._radius[c] = max(float(self._radius[c]), r)
+            self._ang_radius[c] = max(float(self._ang_radius[c]), ang)
+            lo, hi = float(vrnorm.min()), float(vrnorm.max())
+            if counts[c]:
+                lo, hi = min(lo, float(self._vr[c, 0])), max(hi, float(self._vr[c, 1]))
+            self._vr[c] = (lo, hi)
+        self._members = np.concatenate(members)
+        self._offsets = np.concatenate(
+            [[0], np.cumsum(counts + np.diff(bounds))]
+        ).astype(np.int64)
+        if self._dead is not None:
+            self._dead = np.concatenate(dead)
+        self._pos_of = None
+        self._n += m
+        if self._originals is not None:
+            self._originals = np.concatenate(
+                [np.asarray(self._originals, dtype=np.float32), x]
+            )
+        return new_rows
+
+    # ------------------------------------------------------------------ #
+    # Save and open                                                      #
+    # ------------------------------------------------------------------ #
+    def save(self, path, *, originals: bool = True) -> None:
+        """Write the index to one ``.npz`` file at ``path`` (the name is used as
+        given), replacing it atomically.
+
+        The file holds the projection, the cells, the codes, the deletions and,
+        when ``originals`` is true and the index kept them, the original rows a
+        rerank needs. It holds numeric arrays only and :meth:`open` reads it
+        without pickle. The layout is experimental, like this class: a later
+        version may not read it, and it is not the ``.tqe`` container.
+        """
+        if self._recipe is None:
+            raise ValueError(
+                "this IVFIndex does not know the quantizer it was built with; "
+                "build it with create() or from_blocks() to save it"
+            )
+        adc = self._adc
+        pca_blob = io.BytesIO()
+        adc._pca._savez(pca_blob)
+        meta = {
+            "format": IVF_FILE_FORMAT,
+            "version": IVF_FILE_VERSION,
+            "rows": int(self._n),
+            "nlist": int(len(self._c)),
+            "dim": int(adc.dim),
+            "input_dim": int(adc.input_dim),
+            "residual": self._residual,
+            **self._recipe,
+        }
+        arrays = {
+            "meta": np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8),
+            "pca": np.frombuffer(pca_blob.getvalue(), dtype=np.uint8),
+            "centroids": self._c,
+            "members": self._members,
+            "offsets": self._offsets,
+            "radius": self._radius,
+            "vr_range": self._vr,
+            "ang_radius": self._ang_radius,
+            "codes": np.ascontiguousarray(np.asarray(adc._codes), dtype=np.uint8),
+            "cnorm": np.asarray(adc._cnorm, dtype=np.float32),
+            "vrnorm": np.asarray(adc._vrnorm, dtype=np.float32),
+        }
+        if adc._coder.nseg > 1:
+            arrays["segw"] = np.asarray(adc._segw, dtype=np.float32)
+        if self._dead is not None and self._dead.any():
+            arrays["dead"] = self._dead
+        if originals and self._originals is not None:
+            arrays["originals"] = np.asarray(self._originals, dtype=np.float32)
+        with atomic_open(path, "wb") as f:
+            np.savez(f, **arrays)
+
+    @classmethod
+    def open(cls, path) -> IVFIndex:
+        """Read an index written by :meth:`save`.
+
+        Every array is checked against the others before it is used (shapes,
+        the cell boundaries, the row numbers, the code range), and a file that
+        does not fit is refused with a ``ValueError``. The whole index is read
+        into memory.
+        """
+        try:
+            z = np.load(path, allow_pickle=False)
+        except _READ_ERRORS as e:
+            raise _bad_file(str(e)) from e
+        if not hasattr(z, "files"):
+            raise _bad_file("it is a single array, not an archive")
+        with z:
+            names = set(z.files)
+
+            def get(name, dtype, ndim):
+                if name not in names:
+                    raise _bad_file(f"it has no {name!r} array")
+                try:
+                    arr = z[name]
+                except _READ_ERRORS as e:  # a damaged member, or one that needs pickle
+                    raise _bad_file(f"{name!r} cannot be read ({e})") from e
+                if arr.dtype != np.dtype(dtype) or arr.ndim != ndim:
+                    raise _bad_file(
+                        f"{name!r} is {arr.dtype} with {arr.ndim} dimensions, "
+                        f"expected {np.dtype(dtype)} with {ndim}"
+                    )
+                return arr
+
+            try:
+                meta = json.loads(get("meta", np.uint8, 1).tobytes().decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as e:
+                raise _bad_file(f"its header is not JSON ({e})") from e
+            if not isinstance(meta, dict) or meta.get("format") != IVF_FILE_FORMAT:
+                raise _bad_file(f"its header does not name {IVF_FILE_FORMAT!r}")
+            if meta.get("version") != IVF_FILE_VERSION:
+                raise _bad_file(
+                    f"it is version {meta.get('version')!r}; this build reads "
+                    f"version {IVF_FILE_VERSION}"
+                )
+            try:
+                pca = PCAMatryoshka.load(io.BytesIO(get("pca", np.uint8, 1).tobytes()))
+                seed = int(meta["seed"])
+                if meta.get("bit_schedule") is not None:
+                    pipeline = pca.with_weighted_quantizer(
+                        bit_schedule=[
+                            (int(n_), int(b_)) for n_, b_ in meta["bit_schedule"]
+                        ],
+                        seed=seed,
+                    )
+                else:
+                    pipeline = pca.with_quantizer(bits=int(meta["bits"]), seed=seed)
+                adc = ADCIndex(pipeline)
+            except _READ_ERRORS as e:
+                raise _bad_file(
+                    f"its projection or quantizer cannot be rebuilt ({e})"
+                ) from e
+            d = adc.dim
+            cent = get("centroids", np.float32, 2)
+            members = get("members", np.int64, 1)
+            offsets = get("offsets", np.int64, 1)
+            radius = get("radius", np.float32, 1)
+            vr = get("vr_range", np.float32, 2)
+            ang = get("ang_radius", np.float32, 1)
+            codes = get("codes", np.uint8, 2)
+            cnorm = get("cnorm", np.float32, 1)
+            vrnorm = get("vrnorm", np.float32, 1)
+            segw = get("segw", np.float32, 2) if adc._coder.nseg > 1 else None
+            dead = get("dead", np.uint8, 1) if "dead" in names else None
+            orig = get("originals", np.float32, 2) if "originals" in names else None
+
+        n, nlist = len(members), len(cent)
+        if n == 0 or nlist == 0:
+            raise _bad_file("it holds no rows or no cells")
+        if cent.shape[1] != d or codes.shape != (n, d):
+            raise _bad_file(
+                f"the quantizer has {d} dimensions; centroids are {cent.shape} "
+                f"and codes {codes.shape} for {n} rows"
+            )
+        if not (
+            radius.shape == (nlist,)
+            and ang.shape == (nlist,)
+            and vr.shape == (nlist, 2)
+        ):
+            raise _bad_file("the per-cell arrays do not have one entry per cell")
+        if not (cnorm.shape == (n,) and vrnorm.shape == (n,)):
+            raise _bad_file("the per-row norms do not have one entry per row")
+        if segw is not None and segw.shape != (n, adc._coder.nseg):
+            raise _bad_file("the segment weights do not match the rows and segments")
+        if dead is not None and dead.shape != (n,):
+            raise _bad_file("the deletion mask does not have one entry per row")
+        if orig is not None and orig.shape != (n, adc.input_dim):
+            raise _bad_file(
+                f"the original rows are {orig.shape}, expected ({n}, {adc.input_dim})"
+            )
+        if (
+            offsets.shape != (nlist + 1,)
+            or offsets[0] != 0
+            or offsets[-1] != n
+            or (np.diff(offsets) < 0).any()
+        ):
+            raise _bad_file("the cell boundaries do not cover the rows in order")
+        if (
+            members.min() < 0
+            or members.max() >= n
+            or (np.bincount(members, minlength=n) != 1).any()
+        ):
+            raise _bad_file("the row numbers are not each row exactly once")
+        if (codes >= np.asarray(adc._coder.nsym)[None, :]).any():
+            raise _bad_file("a code is outside the quantizer's range")
+        for name, arr in (
+            ("centroids", cent),
+            ("radius", radius),
+            ("vr_range", vr),
+            ("ang_radius", ang),
+            ("cnorm", cnorm),
+            ("vrnorm", vrnorm),
+        ):
+            if not np.isfinite(arr).all():
+                raise _bad_file(f"{name!r} holds NaN or infinity")
+        if segw is not None and not np.isfinite(segw).all():
+            raise _bad_file("'segw' holds NaN or infinity")
+
+        for c in range(nlist):
+            s, e = int(offsets[c]), int(offsets[c + 1])
+            adc.add_coded(
+                codes[s:e],
+                cnorm[s:e],
+                vrnorm[s:e],
+                None if segw is None else segw[s:e],
+            )
+        ivf = cls(
+            adc,
+            cent,
+            members,
+            offsets,
+            radius.copy(),
+            vr.copy(),
+            ang.copy(),
+            orig,
+            bool(meta.get("residual", True)),
+        )
+        if dead is not None:
+            ivf._dead = np.ascontiguousarray(dead != 0, dtype=np.uint8)
+        ivf._recipe = {
+            "bits": meta.get("bits"),
+            "bit_schedule": meta.get("bit_schedule"),
+            "seed": seed,
+        }
+        return ivf
 
     # ------------------------------------------------------------------ #
     # Deletes and filters                                                #
