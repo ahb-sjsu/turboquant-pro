@@ -31,7 +31,7 @@ import warnings
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
 #: ``adc_scan.cpp``'s ``m.attr("VERSION")``: bump both together.
-KERNEL_VERSION = 4
+KERNEL_VERSION = 5
 
 
 class KernelFallbackWarning(RuntimeWarning):

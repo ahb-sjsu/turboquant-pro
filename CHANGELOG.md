@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### 2026-12-22: filtered search; deleted rows are skipped inside the scan (#380, in part)
+- **`TQEIndex.search(..., filter=...)`** restricts a search to a set of rows. `filter` is the external ids
+  that may be returned (any iterable of ints; unknown ids are ignored) or a boolean array over the stored
+  rows. The scan leaves the other rows out before it keeps its top candidates, on every path: compiled
+  kernel, numpy reference, bounded-memory blocks and memory-mapped. A filtered search therefore returns
+  `k` rows whenever `k` live rows pass the filter; where fewer qualify, the remaining slots are `-1` / `NaN`.
+- **Deletes no longer widen the search.** `TQEIndex.search` used to ask the scan for `k + (rows deleted)`
+  candidates and drop the deleted ones afterwards, so its cost grew with every delete until `compact()`.
+  The scan now skips deleted rows itself and is asked for `k` (or `k * rerank`).
+- **`ADCIndex.search(..., skip=...)`** and `ADCIndex.search_chunks(..., skip=...)` take the mask directly:
+  one boolean or uint8 per row, true where the row must not be returned. The pruned scan (`prune=`) is not
+  used together with a mask.
+- **Kernel version 5.** `adc_scan.search_chunks` takes `skip`. A kernel built from an earlier source is
+  refused with a message that says to rebuild it (`python -m turboquant_pro._adc`); until then searches run
+  on the numpy reference and warn.
+- Still open in #380: a filter in the IVF and sharded searches, IVF add/delete/save, and `WHERE` in
+  `tqp query`.
+
 ### 2026-12-21: red-team fixes, first batch (tracking issue #384)
 - **One search contract** (#345, #351, #353). Every index refuses `k < 1`, a non-integer `k`, a negative
   `rerank`, queries of the wrong width or with NaN/inf, and `rerank > 0` without `originals`. Results are

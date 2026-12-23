@@ -757,8 +757,19 @@ class TQEIndex:
         block: int | None = None,
         exact: bool = False,
         mode: str | None = None,
+        filter=None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Top-``k`` external ids per query, excluding tombstoned rows.
+
+        ``filter`` restricts the search to a set of rows: pass the external ids
+        that may be returned (any iterable of ints; ids the index does not hold
+        are ignored), or a boolean array with one entry per stored row, true
+        where the row may be returned. The scan itself leaves out every other
+        row, and every deleted row, before it keeps its top candidates. So a
+        filtered search returns ``k`` rows whenever ``k`` live rows pass the
+        filter, and neither a narrow filter nor a large number of deletions
+        widens the candidate list. Where fewer than ``k`` rows qualify the
+        remaining slots are id ``-1`` with score ``NaN``.
 
         With ``rerank > 0`` the top ``k * rerank`` ADC candidates are rescored
         exactly in the index's metric (against stored originals if kept, else the
@@ -834,9 +845,11 @@ class TQEIndex:
             policy=None if policy is None else type(policy).__name__,
         )
         n_dead = int(np.asarray(self._tomb).sum())
-        # Over-fetch so that after dropping tombstones we still have k * rerank.
+        # The scan skips deleted and filtered-out rows itself (#380), so the
+        # candidate list is k * rerank however many rows are deleted.
+        skip = self._skip_mask(filter, n_dead)
         want = k * max(rerank, 1)
-        fetch = min(n_rows, want + n_dead)
+        fetch = min(n_rows, want)
         # The scorer is the caller's (mode), not a side effect of storage: the
         # kernel and the reference are not interchangeable at the top-k
         # boundary (issue #171). "fast" falls back to the reference only where
@@ -844,12 +857,12 @@ class TQEIndex:
         kernel, reason = self._fast_scorer(block)
         blocked = self._mmap or block is not None or mode == _scorer.EXACT
         if blocked:
-            cand_pos, cand_sc = self._candidate_search(q, fetch, block or 262_144)
+            cand_pos, cand_sc = self._candidate_search(q, fetch, block or 262_144, skip)
             # The blocked scan scores in numpy at full float precision.
             path = "exact" if mode == _scorer.EXACT else "numpy"
         else:
             with _trace.quiet():  # this call's trace, not a second ADCIndex one
-                cand_pos, cand_sc = self._adc.search(q, k=fetch)
+                cand_pos, cand_sc = self._adc.search(q, k=fetch, skip=skip)
             path = "kernel" if kernel else "numpy"
         rr_src = self._originals if (rerank and self._originals is not None) else None
         if path == "kernel":
@@ -871,6 +884,7 @@ class TQEIndex:
                 candidates=int(fetch),
                 rows=int(n_rows),
                 tombstoned=n_dead,
+                filtered=filter is not None,
                 blocked=bool(blocked),
             )
 
@@ -921,7 +935,12 @@ class TQEIndex:
                     oversample = decision.params.get("oversample", 10)
                     with _trace.quiet():  # the escalation belongs to this trace
                         esc_ids, esc_sc = self.search(
-                            queries, k=k, rerank=oversample, block=block, mode=mode
+                            queries,
+                            k=k,
+                            rerank=oversample,
+                            block=block,
+                            mode=mode,
+                            filter=filter,
                         )
                     if tr:
                         tr.lap(
@@ -936,6 +955,47 @@ class TQEIndex:
         if tr:
             self._trace_results(tr, first, out_ids, out_sc, k, rerank, rr_src)
         return out_ids, out_sc
+
+    def _skip_mask(self, filter, n_dead: int) -> np.ndarray | None:
+        """One uint8 per stored row, nonzero where a search must not return the
+        row: deleted, or outside ``filter``. ``None`` when every row qualifies."""
+        if filter is None:
+            return np.asarray(self._tomb, dtype=np.uint8) if n_dead else None
+        n = int(self._adc.size)
+        if isinstance(filter, (str, bytes)):
+            raise ValueError("filter must be integer ids or a boolean array")
+        try:
+            f = filter if isinstance(filter, np.ndarray) else np.asarray(list(filter))
+        except TypeError:
+            raise ValueError(
+                "filter must be an iterable of integer ids or a boolean array "
+                "over the stored rows"
+            ) from None
+        if f.dtype == np.bool_:
+            if f.shape != (n,):
+                raise ValueError(
+                    f"a boolean filter needs one entry per stored row, ({n},); "
+                    f"got shape {tuple(f.shape)}"
+                )
+            skip = (~f).astype(np.uint8)
+        else:
+            if f.ndim != 1 or (f.size and f.dtype.kind not in "iu"):
+                raise ValueError(
+                    "filter must be a 1-D sequence of integer ids or a boolean "
+                    f"array over the stored rows; got dtype {f.dtype}, "
+                    f"shape {tuple(f.shape)}"
+                )
+            if self._id_pos is None:  # memory-mapped: no id dictionary is built
+                skip = (~np.isin(np.asarray(self._ids), f)).astype(np.uint8)
+            else:
+                skip = np.ones(n, dtype=np.uint8)
+                get = self._id_pos.get
+                pos = [p for p in (get(int(i)) for i in f.tolist()) if p is not None]
+                if pos:
+                    skip[np.asarray(pos, dtype=np.int64)] = 0
+        if n_dead:
+            skip |= np.asarray(self._tomb, dtype=np.uint8)
+        return skip
 
     def _trace_results(self, tr, first, out_ids, out_sc, k, rerank, rr_src) -> None:
         """Record the first query's results and finish the trace. Approximate
@@ -1243,8 +1303,10 @@ class TQEIndex:
         xp = np.asarray(self._adc._cnorm[positions])[:, None] * unrot
         return np.asarray(self._pca.inverse_transform(xp), dtype=np.float32)
 
-    def _candidate_search(self, q: np.ndarray, kk: int, block: int):
-        """Blocked ADC top-``kk`` over the (possibly memory-mapped) codes.
+    def _candidate_search(self, q: np.ndarray, kk: int, block: int, skip=None):
+        """Blocked ADC top-``kk`` over the (possibly memory-mapped) codes. Rows
+        whose ``skip`` byte is nonzero are left out and, when fewer than ``kk``
+        other rows exist, the missing slots come back as index ``-1``.
 
         Streams the code array in row-blocks and keeps a running top-``kk``, so
         peak memory is ``O(n_queries * block)`` regardless of how many vectors
@@ -1270,8 +1332,11 @@ class TQEIndex:
                 np.asarray(cnorm[s:e]),
                 np.asarray(vrnorm[s:e]),
             )
+            sc = sc.astype(np.float32)
+            if skip is not None:
+                sc[:, skip[s:e] != 0] = -np.inf
             ix = np.broadcast_to(np.arange(s, e, dtype=np.int64), (nq, e - s))
-            csc = np.concatenate([best_sc, sc.astype(np.float32)], axis=1)
+            csc = np.concatenate([best_sc, sc], axis=1)
             cix = np.concatenate([best_ix, ix], axis=1)
             if csc.shape[1] > kk:
                 part = np.argpartition(-csc, kk - 1, axis=1)[:, :kk]
@@ -1280,10 +1345,11 @@ class TQEIndex:
             else:
                 best_sc, best_ix = csc, cix
         order = np.argsort(-best_sc, axis=1)
-        return (
-            np.take_along_axis(best_ix, order, axis=1),
-            np.take_along_axis(best_sc, order, axis=1),
-        )
+        out_ix = np.take_along_axis(best_ix, order, axis=1)
+        out_sc = np.take_along_axis(best_sc, order, axis=1)
+        if skip is not None:
+            out_ix = np.where(np.isneginf(out_sc), -1, out_ix)
+        return out_ix, out_sc
 
 
 def index_info(path: str) -> dict:

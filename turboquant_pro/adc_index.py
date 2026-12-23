@@ -689,14 +689,17 @@ class ADCIndex:
         k: int,
         use_simd: bool = True,
         mode: str | None = None,
+        skip: np.ndarray | None = None,
     ):
         """Scan of the chunks ``probes[q]`` names for each query (``-1`` pads), with
         the per-(query, chunk) constant ``biases``; the flat and IVF paths share
         it. Returns ``(indices, scores)`` with indices positional in chunk order.
         Uses the kernel when it can scan this index and ``mode`` is not
-        ``"exact"``, else the numpy path (the reference scorer)."""
+        ``"exact"``, else the numpy path (the reference scorer). ``skip`` is
+        ``None`` or one uint8 per row; a row whose byte is nonzero is never
+        returned (see :meth:`search`)."""
         if mode == _scorer.EXACT or not self._kernel_scan():
-            return self._search_chunks_numpy(q_rot, probes, biases, k)
+            return self._search_chunks_numpy(q_rot, probes, biases, k, skip)
         blocks, ns, offsets = self._kernel_chunks()
         return self._kernel.search_chunks(
             blocks,
@@ -713,7 +716,24 @@ class ADCIndex:
             np.ascontiguousarray(biases, dtype=np.float32),
             int(k),
             bool(use_simd),
+            skip,
         )
+
+    def _check_skip(self, skip) -> np.ndarray | None:
+        """``skip`` as a contiguous uint8 array of one byte per row, or ``None``."""
+        if skip is None:
+            return None
+        m = np.asarray(skip)
+        if m.dtype != np.bool_ and m.dtype != np.uint8:
+            raise ValueError(
+                f"skip must be a boolean or uint8 array, got dtype {m.dtype}"
+            )
+        if m.shape != (self.size,):
+            raise ValueError(
+                f"skip has shape {tuple(m.shape)}; it needs one entry per indexed "
+                f"row, ({self.size},)"
+            )
+        return np.ascontiguousarray(m, dtype=np.uint8)
 
     def search(
         self,
@@ -724,8 +744,17 @@ class ADCIndex:
         prune: tuple[float, float] | None = None,
         mode: str | None = None,
         return_scores: bool | None = None,
+        skip: np.ndarray | None = None,
     ):
         """Return ``(indices, scores)`` for the top-``k`` matches per query.
+
+        ``skip`` filters the search: a boolean (or uint8) array with one entry
+        per indexed row, where a true entry keeps that row out of the result.
+        The scan drops those rows before the top-``k``, in the kernel and in the
+        numpy reference alike, so a filtered search still returns ``k`` rows
+        when ``k`` unskipped rows exist and costs one scan whatever share of
+        the index is skipped. With ``skip`` the pruned scan (``prune``) is not
+        used.
 
         ``k`` must be a positive integer and ``queries`` one vector or an
         ``(n, input_dim)`` batch of finite values. The result has ``k`` columns;
@@ -768,6 +797,7 @@ class ADCIndex:
         k = _args.check_k(k)
         rerank = _args.check_rerank(rerank)
         queries = _args.as_queries(queries, self.input_dim)
+        skip = self._check_skip(skip)
         if rerank and originals is None:
             raise ValueError(
                 "rerank > 0 needs originals: the float32 corpus, one row per "
@@ -796,9 +826,10 @@ class ADCIndex:
             # above 4 bits and memory-mapped stores take the numpy path, which is
             # exact (and identical in ranking to the blocked, IVF and sharded
             # paths, which share score_block).
-            idx, sc = self._search_numpy(q_rot, qbias, kk)
+            idx, sc = self._search_numpy(q_rot, qbias, kk, skip)
         elif (
             prune is not None
+            and skip is None
             and hasattr(self._kernel, "search_pruned")
             and len(self._chunks) == 1
             and self._coder.nseg == 1
@@ -826,7 +857,7 @@ class ADCIndex:
             nc = len(self._chunks)
             probes = np.broadcast_to(np.arange(nc, dtype=np.int32), (len(q_rot), nc))
             biases = np.broadcast_to(qbias[:, None], (len(q_rot), nc))
-            idx, sc = self.search_chunks(q_rot, probes, biases, kk)
+            idx, sc = self.search_chunks(q_rot, probes, biases, kk, skip=skip)
         if path == "numpy":
             first_stage = _scorer.EXACT_FLOAT
         elif path == "kernel_pruned":  # the pruned scan is uint8 on every build
@@ -905,8 +936,9 @@ class ADCIndex:
             for s in range(0, c.n, block):
                 yield np.asarray(c.codes[s : min(s + block, c.n)])
 
-    def _search_chunks_numpy(self, q_rot, probes, biases, k):
-        """Exact float scan of probed chunks, one query at a time."""
+    def _search_chunks_numpy(self, q_rot, probes, biases, k, skip=None):
+        """Exact float scan of probed chunks, one query at a time. Rows whose
+        ``skip`` byte is nonzero are dropped before the top-``k``."""
         probes = np.asarray(probes, dtype=np.int64)
         biases = np.asarray(biases, dtype=np.float32)
         nq = len(q_rot)
@@ -929,21 +961,30 @@ class ADCIndex:
                 sc = score_block(
                     self._metric, adc, biases[i, p : p + 1], cnorm[s:e], vrnorm[s:e]
                 )[0]
-                parts_ix.append(np.arange(s, e, dtype=np.int64))
-                parts_sc.append(sc.astype(np.float32))
+                rows_ix = np.arange(s, e, dtype=np.int64)
+                sc = sc.astype(np.float32)
+                if skip is not None:
+                    live = np.asarray(skip[s:e]) == 0
+                    rows_ix, sc = rows_ix[live], sc[live]
+                parts_ix.append(rows_ix)
+                parts_sc.append(sc)
             if not parts_ix:
                 continue
             ix = np.concatenate(parts_ix)
             sc = np.concatenate(parts_sc)
             m = min(k, len(ix))
+            if m == 0:
+                continue
             top = np.argpartition(-sc, m - 1)[:m]
             top = top[np.argsort(-sc[top], kind="stable")]
             out_ix[i, :m] = ix[top]
             out_sc[i, :m] = sc[top]
         return out_ix, out_sc
 
-    def _search_numpy(self, q_rot, qbias, kk):
-        """Exact float scan over every chunk, blockwise, with a running top-``kk``."""
+    def _search_numpy(self, q_rot, qbias, kk, skip=None):
+        """Exact float scan over every chunk, blockwise, with a running top-``kk``.
+        Rows whose ``skip`` byte is nonzero score ``-inf`` and come back as ``-1``
+        when fewer than ``kk`` other rows exist."""
         nq = len(q_rot)
         segw = self._segw
         cnorm, vrnorm = self._cnorm, self._vrnorm
@@ -956,8 +997,11 @@ class ADCIndex:
             cc = self._coder.reconstruct(rows, None if segw is None else segw[s:e])
             adc = q_rot @ cc.T
             sc = score_block(self._metric, adc, qbias, cnorm[s:e], vrnorm[s:e])
+            sc = sc.astype(np.float32)
+            if skip is not None:
+                sc[:, np.asarray(skip[s:e]) != 0] = -np.inf
             ix = np.broadcast_to(np.arange(s, e, dtype=np.int64), (nq, e - s))
-            csc = np.concatenate([best_sc, sc.astype(np.float32)], axis=1)
+            csc = np.concatenate([best_sc, sc], axis=1)
             cix = np.concatenate([best_ix, ix], axis=1)
             keep = min(kk, csc.shape[1])
             part = np.argpartition(-csc, keep - 1, axis=1)[:, :keep]
@@ -965,10 +1009,11 @@ class ADCIndex:
             best_ix = np.take_along_axis(cix, part, axis=1)
             s = e
         order = np.argsort(-best_sc, axis=1, kind="stable")
-        return (
-            np.take_along_axis(best_ix, order, axis=1),
-            np.take_along_axis(best_sc, order, axis=1),
-        )
+        out_ix = np.take_along_axis(best_ix, order, axis=1)
+        out_sc = np.take_along_axis(best_sc, order, axis=1)
+        if skip is not None:
+            out_ix = np.where(np.isneginf(out_sc), -1, out_ix)
+        return out_ix, out_sc
 
     def _check_originals(self, originals):
         """``originals`` as an array of one row per indexed vector, without a copy.

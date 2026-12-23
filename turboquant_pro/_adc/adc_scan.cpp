@@ -260,10 +260,13 @@ static inline float row_score_f(const RowTerms& R, int64_t n, float bias, const 
 }
 
 // The scan: every query against the chunks it probes, one streaming top-k per query.
+// ``skip`` (nullptr, or one byte per global row) names rows that are never returned:
+// a nonzero byte keeps the row out of the top-k, so a filter or a deleted row costs
+// one byte read instead of a wider candidate list.
 static void scan_core(const std::vector<Chunk>& chunks, const float* queries, int Q,
                       const Tables& T, const RowTerms& R, const int32_t* probes,
                       const float* biases, int P, int k, bool use_simd, int64_t* oi,
-                      float* os) {
+                      float* os, const uint8_t* skip) {
   const int d = T.d;
   const int nseg = T.nseg;
   const size_t strip = (size_t)d * (BLK / 2);
@@ -297,6 +300,7 @@ static void scan_core(const std::vector<Chunk>& chunks, const float* queries, in
                               &acc32[(size_t)g * BLK]);
             for (int t = 0; t < tmax; ++t) {
               const int64_t n = ch.off + base + t;
+              if (skip != nullptr && skip[n]) continue;
               float s = row_score(R, n, bias, scale, segbias.data(), acc32.data(), BLK, t);
               if (s > thr) {
                 top.push(s, n);
@@ -310,6 +314,7 @@ static void scan_core(const std::vector<Chunk>& chunks, const float* queries, in
             scan_ref_range(blk, lut_f.data(), T.segs[g], T.segs[g + 1], &accf[(size_t)g * BLK]);
           for (int t = 0; t < tmax; ++t) {
             const int64_t n = ch.off + base + t;
+            if (skip != nullptr && skip[n]) continue;
             float s = row_score_f(R, n, bias, accf.data(), BLK, t);
             if (s > thr) {
               top.push(s, n);
@@ -356,7 +361,7 @@ py::tuple search_chunks(py::list chunks, arr<int64_t> ns, arr<int64_t> offsets,
                         arr<float> queries, arr<float> tables, arr<int32_t> nsym,
                         arr<int32_t> segs, arr<float> vnorm, arr<float> vrnorm,
                         py::object segw, arr<int32_t> probes, arr<float> biases, int k,
-                        bool use_simd) {
+                        bool use_simd, py::object skip) {
   if (k < 1) throw std::invalid_argument("adc_scan: k must be at least 1");
   const Tables T = tables_of(tables, nsym, segs);
   const int d = T.d;
@@ -405,6 +410,14 @@ py::tuple search_chunks(py::list chunks, arr<int64_t> ns, arr<int64_t> offsets,
   const int P = (int)probes.shape(1);
   for (py::ssize_t i = 0; i < probes.size(); ++i)
     if (probes.data()[i] >= nc) throw std::invalid_argument("adc_scan: probe names no chunk");
+  arr<uint8_t> skip_a;  // held while the GIL is released
+  const uint8_t* skip_p = nullptr;
+  if (!skip.is_none()) {
+    skip_a = skip.cast<arr<uint8_t>>();
+    if (skip_a.ndim() != 1 || skip_a.shape(0) < N)
+      throw std::invalid_argument("adc_scan: skip must be one byte per row the chunks cover");
+    skip_p = skip_a.data();
+  }
 
   auto out_idx = py::array_t<int64_t>({(py::ssize_t)Q, (py::ssize_t)k});
   auto out_sc = py::array_t<float>({(py::ssize_t)Q, (py::ssize_t)k});
@@ -413,7 +426,7 @@ py::tuple search_chunks(py::list chunks, arr<int64_t> ns, arr<int64_t> offsets,
   {
     py::gil_scoped_release release;
     scan_core(cv, queries.data(), Q, T, R, probes.data(), biases.data(), P, k, use_simd, oi,
-              os);
+              os, skip_p);
   }
   return py::make_tuple(out_idx, out_sc);
 }
@@ -472,7 +485,7 @@ py::tuple search(arr<uint8_t> codes, arr<float> queries, arr<float> cent, arr<fl
   {
     py::gil_scoped_release release;
     scan_core(cv, queries.data(), Q, T, R, probes.data(), qbias.data(), 1, k, use_simd, oi,
-              os);
+              os, nullptr);
   }
   return py::make_tuple(out_idx, out_sc);
 }
@@ -645,7 +658,9 @@ PYBIND11_MODULE(adc_scan, m) {
       "per-dim symbol tables, segments, streaming top-k, no uint16 wrap)";
   // v4: reports whether the AVX2 uint8-LUT path was compiled in, so a result can name
   // the scorer that made it (turboquant_pro.scorer). No change to any scan.
-  m.attr("VERSION") = 4;
+  // v5: search_chunks takes ``skip``, one byte per row; a nonzero byte keeps the row
+  // out of the result (filtered search, deleted rows).
+  m.attr("VERSION") = 5;
 #if defined(__AVX2__)
   m.attr("SIMD") = true;
 #else
@@ -655,7 +670,8 @@ PYBIND11_MODULE(adc_scan, m) {
   m.def("search_chunks", &search_chunks, py::arg("chunks"), py::arg("ns"), py::arg("offsets"),
         py::arg("queries"), py::arg("tables"), py::arg("nsym"), py::arg("segs"),
         py::arg("vnorm"), py::arg("vrnorm"), py::arg("segw"), py::arg("probes"),
-        py::arg("biases"), py::arg("k") = 10, py::arg("use_simd") = true);
+        py::arg("biases"), py::arg("k") = 10, py::arg("use_simd") = true,
+        py::arg("skip") = py::none());
   m.def("search", &search, py::arg("codes"), py::arg("queries"), py::arg("cent"),
         py::arg("vnorm"), py::arg("vrnorm"), py::arg("qbias"), py::arg("k") = 10,
         py::arg("use_simd") = true);
