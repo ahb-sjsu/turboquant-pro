@@ -18,7 +18,7 @@
  "build_threads": 12,
  "min_timed_seconds": 1.0,
  "latency_queries": 200,
- "slow_point": {"probe_queries": 20, "below_qps": 5.0, "timed_queries": 100},
+ "slow_point": {"probe_queries": 20, "below_qps": 5.0, "timed_queries": 100, "probe_only_below_qps": 1.0},
  "memory_window": [0.80, 1.05],
  "verdict": {"faster": 1.25, "slower": 0.80},
  "summary": {"majority": 0.6666666667, "max_slower_for_comparable": 0.1666666667},

@@ -327,5 +327,52 @@ near ties. The three 1M-row arms were built one-shot, as registered, and are not
 rebuilt. Build time and build memory on the 10M arm therefore describe the block-wise
 path. The grid, the search path, the bars and the checks are unchanged.
 
+**Amendment 3, 2026-12-24, before any timed wave. The slow-point rule, chosen by the
+owner.**
+
+*What was known.* All indexes of the three 1M-row arms were built. The calibration wave
+had run on `glove-100-angular`: one build per family, once at each thread count, stored
+apart from the results. No timed repeat existed. The calibration showed that exhaustive
+scans without a fast path are very slow at one thread: about 1 query per second for
+FAISS's 2-bit TurboQuant type, about 3 for its 4-bit scalar quantizer, 20 for
+`faiss-flat` and 48 for `tq-flat` at 2 bits. A flat scan's cost grows with rows times
+dimension, about 13 times GloVe's on `dbpedia-3large-1536-1m` and about 86 times on
+`wiki1024-10m`. From that the analyst estimated about 470 hours for the registered
+grid. The estimate is an extrapolation from one arm. The owner was given three options
+(this rule, dropping one-thread measurement on the two large arms, or running as
+registered) and chose this rule.
+
+*The rule.* Every search point is first probed with 20 queries, as registered. If the
+probe runs below 1 query per second:
+
+- the point is recorded from the probe alone: its rate and its recall@10 over those 20
+  queries (the first 20 queries of the arm, not a half), marked `probe_only`;
+- it is measured in repeat 1 only. Later repeats of the same (build, thread count) skip
+  it;
+- it takes no part in selection, matching or any verdict, and it is not an operating
+  point. `scored.json` lists every such point under `below_1_qps` with its probe rate,
+  recall and bytes in RAM.
+
+The rule is the same for every family, turboquant-pro's included. A point probed at or
+above 1 query per second in repeat 1 that falls below it in a later repeat is recorded
+from the probe in that repeat. It then lacks a repeat, and any pair it is in is
+INCONCLUSIVE by the rule of section 6.
+
+*What it costs the result.* A family whose only qualified points at a recall target
+are below 1 query per second has no operating point there. Comparisons that would have
+been scored against such points are not scored. From the calibration, most of those
+are slow peer points (FAISS's scalar and TurboQuant types at one thread on the two
+large arms), against which turboquant-pro would probably have been FASTER, and some
+are `tq-flat` at one thread on `wiki1024-10m`. The summary reading S1 is therefore
+taken over fewer pairs than registered, and the `below_1_qps` table must be read
+beside it.
+
+*One other change, to the same end.* The warm-up before the memory reading is 1 query
+at the build's first and last search point, not 4. At 0.01 queries per second, 8
+warm-up queries would take more than ten minutes in every process.
+
+The estimate with this rule is about 70 to 75 hours. The grid, the bars, the checks
+and section 7 are unchanged.
+
 Differences between the draft of this file and the registered text are stated where
 they occur (sections 2, 4 and 6) and were made before registration.

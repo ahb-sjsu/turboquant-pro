@@ -16,8 +16,10 @@ pinned by the caller (``run.py``) to as many CPUs as it has threads. It:
 3. at one thread, also times single-query calls on the report half.
 
 A search point that a probe of 20 queries shows below 5 queries per second is
-timed on the first 100 queries of each half and flagged ``short_batch``
-(``config.json: slow_point``).
+timed on the first 100 queries of each half and flagged ``short_batch``. One the
+probe shows below 1 query per second is recorded from the probe alone, in repeat
+1 only, flagged ``probe_only``, and takes no part in a verdict (Amendment 3).
+The numbers are in ``config.json: slow_point``.
 """
 
 from __future__ import annotations
@@ -58,6 +60,20 @@ def run_batch(fam, h, q, sp, threads, corpus, metric):
     cand = fam.search(h, q, kk, sp, threads)
     ids = rerank(corpus, q, cand, metric, threads) if r else cand[:, :K]
     return ids, time.perf_counter() - t0, time.process_time() - c0
+
+
+def probe_only_in_first_repeat(out: str, repeat: str) -> set:
+    """Search points that repeat 1 of this same measurement recorded from the
+    probe alone. Later repeats do not measure them again (Amendment 3)."""
+    if repeat == "1" or ".r" not in os.path.basename(out):
+        return set()
+    stem = os.path.basename(out).rsplit(".r", 1)[0]
+    first = os.path.join(os.path.dirname(out), f"{stem}.r1.json")
+    if not os.path.exists(first):
+        return set()
+    with open(first, encoding="utf-8") as f:
+        points = json.load(f).get("points", {})
+    return {k for k, v in points.items() if v.get("probe_only")}
 
 
 def main() -> int:
@@ -101,7 +117,7 @@ def main() -> int:
         base = rss_bytes()
         h = fam.load(cfg, meta, out_dir, T)
         for sp in (points[0], points[-1]):  # warm-up; touches the index
-            fam.search(h, q[:4], K, sp, T)
+            fam.search(h, q[:1], K, sp, T)
         loaded = rss_bytes()
         rec["rss_baseline_bytes"] = base
         rec["rss_loaded_bytes"] = loaded
@@ -109,12 +125,34 @@ def main() -> int:
         need_rows = any(int(p.get("rerank", 0)) for p in points)
         corpus = load_corpus(a.root, a.arm) if need_rows else None
         slow = CONFIG["slow_point"]
+        skip = probe_only_in_first_repeat(a.out, a.repeat)
         for sp in points:
+            if sp["id"] in skip:  # Amendment 3: measured once, in repeat 1
+                rec["points"][sp["id"]] = {
+                    "search": sp,
+                    "probe_only": True,
+                    "skipped": "probe-only in repeat 1",
+                }
+                continue
             p = {"search": sp, "halves": {}}
-            _, wall, _ = run_batch(
-                fam, h, q[: slow["probe_queries"]], sp, T, corpus, meta["metric"]
+            nprobe = slow["probe_queries"]
+            ids, wall, cpu = run_batch(
+                fam, h, q[:nprobe], sp, T, corpus, meta["metric"]
             )
-            short = slow["probe_queries"] / wall < slow["below_qps"]
+            if nprobe / wall < slow["probe_only_below_qps"]:  # Amendment 3
+                rec["points"][sp["id"]] = {
+                    "search": sp,
+                    "probe_only": True,
+                    "probe": {
+                        "queries": nprobe,
+                        "wall_s": wall,
+                        "cpu_s": cpu,
+                        "qps": nprobe / wall,
+                        "recall10": float(recall_per_query(ids, gt[:nprobe]).mean()),
+                    },
+                }
+                continue
+            short = nprobe / wall < slow["below_qps"]
             p["short_batch"] = bool(short)
             for half in ("selection", "report"):
                 idx = split[half][: slow["timed_queries"]] if short else split[half]

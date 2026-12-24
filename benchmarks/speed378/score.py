@@ -15,6 +15,8 @@ The steps, in the order the registration gives them:
    its fastest qualified point by selection-half speed.
 4. A pair's verdict comes from the **report** half only: the ratio of the two
    medians and the per-repeat ratios.
+   A search point recorded from its probe alone (below 1 query per second,
+   Amendment 3) is in no pair; such points are listed under ``below_1_qps``.
 5. The checks MC1 to MC4 decide whether the run is valid (MC5 is enforced when
    the repeats are taken).
 """
@@ -44,6 +46,32 @@ def load(root: str) -> list[dict]:
     return out
 
 
+def probe_only(records: list[dict]) -> list[dict]:
+    """Search points recorded from the probe alone (Amendment 3): below 1 query
+    per second, measured once, in no verdict."""
+    out = []
+    for rec in records:
+        for sp_id, p in rec.get("points", {}).items() if rec.get("ok") else ():
+            if p.get("probe_only") and "probe" in p:
+                out.append(
+                    {
+                        "arm": rec["arm"],
+                        "family": rec["family"],
+                        "build": rec["build"]["id"],
+                        "search": sp_id,
+                        "threads": rec["threads"],
+                        "repeat": rec["repeat"],
+                        "ram_bytes": rec["index_bytes_per_vector"]
+                        + (4 * rec["dim"] if p["search"].get("rerank") else 0),
+                        **p["probe"],
+                    }
+                )
+    return sorted(
+        out,
+        key=lambda x: (x["arm"], x["threads"], x["family"], x["build"], x["search"]),
+    )
+
+
 def summarize(records: list[dict]) -> list[dict]:
     """One point per (arm, family, build, search point, threads)."""
     acc: dict[tuple, dict] = {}
@@ -51,6 +79,8 @@ def summarize(records: list[dict]) -> list[dict]:
         if not rec.get("ok"):
             continue
         for sp_id, p in rec["points"].items():
+            if p.get("probe_only"):
+                continue
             key = (rec["arm"], rec["family"], rec["build"]["id"], sp_id, rec["threads"])
             a = acc.setdefault(
                 key,
@@ -310,6 +340,7 @@ def score(records: list[dict]) -> dict:
         }
         for fam, v in sorted(by_family.items())
     }
+    report["below_1_qps"] = probe_only(records)
     report["checks"] = checks(points)
     report["valid"] = all(c["pass"] for c in report["checks"].values())
     report["points"] = [
@@ -337,6 +368,7 @@ def main() -> int:
         f.write("\n")
     print(json.dumps({k: report[k] for k in ("valid", "checks", "S1")}, indent=1))
     print(len(report["comparisons"]), "pairs,", len(report["byte_gaps"]), "byte gaps")
+    print(len(report["below_1_qps"]), "search points below 1 query per second")
     return 0
 
 
