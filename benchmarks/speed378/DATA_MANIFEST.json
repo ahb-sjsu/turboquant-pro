@@ -1,0 +1,128 @@
+{
+ "files": {
+  "dbpedia-3large-1536-1m/corpus.npy": {
+   "bytes": 6082560128,
+   "sha256": "38e0be3f3c70b50e04ccba0c1a495d905fd592d8692620c7193b1bf9368e4855"
+  },
+  "dbpedia-3large-1536-1m/gt.npy": {
+   "bytes": 80128,
+   "sha256": "2b7ded36cd6ceceb7d8307f76e1b95838f510abe998801de502c5b82b263d75d"
+  },
+  "dbpedia-3large-1536-1m/meta.json": {
+   "bytes": 126,
+   "content": {
+    "arm": "dbpedia-3large-1536-1m",
+    "dim": 1536,
+    "metric": "cosine",
+    "n": 990000,
+    "queries": 1000,
+    "source_kind": "npy"
+   },
+   "sha256": "5a760e08d88696d7b1b8f8df91870e6ceefb5c7780fa1fb57ef9516517825eaa"
+  },
+  "dbpedia-3large-1536-1m/queries.npy": {
+   "bytes": 6144128,
+   "sha256": "e2a3c85d7dfbad23b7e5a7e423e86033a1806feeaac4456214538a9b0028ddeb"
+  },
+  "dbpedia-3large-1536-1m/split.json": {
+   "bytes": 6927,
+   "sha256": "2058b2f06826797c04cfd2117fe233a5c8835f26b3ba9fbeccff61b1d9c986c6"
+  },
+  "glove-100-angular/corpus.npy": {
+   "bytes": 473405728,
+   "sha256": "dbf6f79d686ea5577a5d721650faf6e431280ed70e0b243d1cf4b4623ab62d29"
+  },
+  "glove-100-angular/gt.npy": {
+   "bytes": 160128,
+   "sha256": "8ad443c6dde4fbdf7db67395044b1b6dc41e3db67188bbb5f600ddff1f369d0f"
+  },
+  "glove-100-angular/gt_provided.npy": {
+   "bytes": 160128,
+   "sha256": "8ad443c6dde4fbdf7db67395044b1b6dc41e3db67188bbb5f600ddff1f369d0f"
+  },
+  "glove-100-angular/meta.json": {
+   "bytes": 158,
+   "content": {
+    "arm": "glove-100-angular",
+    "dim": 100,
+    "metric": "cosine",
+    "n": 1183514,
+    "provided_vs_exact_recall10": 1.0,
+    "queries": 2000,
+    "source_kind": "hdf5"
+   },
+   "sha256": "25c4292bcdc1ab3ab52f70099498cb9db233ed90b18116584ce87b47c626c88d"
+  },
+  "glove-100-angular/queries.npy": {
+   "bytes": 800128,
+   "sha256": "d07886874fa7c2d44852e74cf23ca975c83e476cce063daea0eefc061633e68d"
+  },
+  "glove-100-angular/split.json": {
+   "bytes": 14927,
+   "sha256": "78b223ea10b6d27136790b532f129b26a55f3847c6f3e996ca7763e10d83f408"
+  },
+  "sift-128-euclidean/corpus.npy": {
+   "bytes": 512000128,
+   "sha256": "4921953796bc066d3a4be1c6b26e32a27b8931080f21afe30824a63e65cb768d"
+  },
+  "sift-128-euclidean/gt.npy": {
+   "bytes": 160128,
+   "sha256": "27f2e7f79e09d29dbca59f09cd864dff7356450f5d26ed3baec0f2f06318fa6b"
+  },
+  "sift-128-euclidean/gt_provided.npy": {
+   "bytes": 160128,
+   "sha256": "8e4203d5deef8bb46e6f76519dbd7056424ce8bbd90b014eac2ded9c9b9bef89"
+  },
+  "sift-128-euclidean/meta.json": {
+   "bytes": 244,
+   "content": {
+    "arm": "sift-128-euclidean",
+    "dim": 128,
+    "metric": "l2",
+    "n": 1000000,
+    "provided_vs_exact_recall10": 0.9993,
+    "queries": 2000,
+    "source_kind": "hdf5",
+    "source_sha256": "dd6f0a6ed6b7ebb8934680f861a33ed01ff33991eaee4fd60914d854a0ca5984"
+   },
+   "sha256": "85ac8fb689286bf7f92f930692d4f5f79f3d669dd58e2797d13324ca2d3c034e"
+  },
+  "sift-128-euclidean/queries.npy": {
+   "bytes": 1024128,
+   "sha256": "3efa94933ad08a42497a41851af106bef464f0c378fd63e29acc0a5f870a7189"
+  },
+  "sift-128-euclidean/split.json": {
+   "bytes": 14927,
+   "sha256": "78b223ea10b6d27136790b532f129b26a55f3847c6f3e996ca7763e10d83f408"
+  },
+  "wiki1024-10m/corpus.npy": {
+   "bytes": 40955904128,
+   "sha256": "c4991dd5754cf313bcce2527c5ab63e6f277d0408d96fee91029fd5b55f7afde"
+  },
+  "wiki1024-10m/gt.npy": {
+   "bytes": 80128,
+   "sha256": "0b5f02e68a5ba9d71cb4a001aaad496d115a03ab547f433b5f1d89944d4d80d5"
+  },
+  "wiki1024-10m/meta.json": {
+   "bytes": 117,
+   "content": {
+    "arm": "wiki1024-10m",
+    "dim": 1024,
+    "metric": "cosine",
+    "n": 9999000,
+    "queries": 1000,
+    "source_kind": "npy"
+   },
+   "sha256": "7a09e39e34e826e59d61b79c0be691cf03d667ff08ef672fc01f6280be64a9b9"
+  },
+  "wiki1024-10m/queries.npy": {
+   "bytes": 4096128,
+   "sha256": "beaa8182ce322c60c3ebb337e17936474f46b8c34b170a4ea943c4e5a98e25b7"
+  },
+  "wiki1024-10m/split.json": {
+   "bytes": 6927,
+   "sha256": "2058b2f06826797c04cfd2117fe233a5c8835f26b3ba9fbeccff61b1d9c986c6"
+  }
+ },
+ "note": "sha256 of the staged files of every arm, taken on Atlas before any cell ran. corpus.npy is float32, normalized on the cosine arms."
+}

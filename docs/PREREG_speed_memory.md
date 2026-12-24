@@ -307,6 +307,12 @@ kernel made after this run is measured by a new run of the same harness, as #379
 
 ## 10. Amendment log
 
-Empty at registration. Differences between the draft of this file and the registered
-text are stated where they occur (sections 2, 4 and 6) and were made before any method
-ran on a registered arm.
+**Amendment 1, 2026-12-24, before any index was built. Staging fix, no rule changed.**
+`stage.py` could not download `sift-128-euclidean.hdf5`: the server refused Python's
+default client name with HTTP 403, and the script then failed on a missing file instead
+of stopping with the reason. The script now sends a generic client name and stops with
+a message when a download fails. The other three arms had staged before the failure and
+are unchanged. No measurement code, grid, bar or check is touched.
+
+Differences between the draft of this file and the registered text are stated where
+they occur (sections 2, 4 and 6) and were made before registration.

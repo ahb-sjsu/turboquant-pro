@@ -29,6 +29,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import sys
 import time
 import urllib.request
@@ -138,13 +139,17 @@ def stage_sift(root: str, src_ann: str) -> None:
         if not os.path.exists(path):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             tmp = path + ".part"
+            req = urllib.request.Request(SIFT_URL, headers={"User-Agent": "curl/8"})
             for attempt in range(5):
                 try:
-                    urllib.request.urlretrieve(SIFT_URL, tmp)
+                    with urllib.request.urlopen(req) as r, open(tmp, "wb") as f:
+                        shutil.copyfileobj(r, f, 1 << 24)
                     break
                 except OSError as e:
                     print("download failed, retrying:", e, flush=True)
                     time.sleep(10 * (attempt + 1))
+            else:
+                raise SystemExit(f"could not download {SIFT_URL}")
             os.replace(tmp, path)
     arm = "sift-128-euclidean"
     d = arm_dir(root, arm)
