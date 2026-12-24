@@ -314,5 +314,18 @@ of stopping with the reason. The script now sends a generic client name and stop
 a message when a download fails. The other three arms had staged before the failure and
 are unchanged. No measurement code, grid, bar or check is touched.
 
+**Amendment 2, 2026-12-24, before any index of `wiki1024-10m` was built and before any
+measurement. Build path of `tq-flat` on the 10M arm, no rule changed.** The one-shot
+`TQEIndex.create` peaked at 38.6 GB of resident memory building from the 5.7 GB corpus
+of `dbpedia-3large-1536-1m`. At that proportion the 41 GB corpus of `wiki1024-10m` would
+not fit in Atlas's memory. On an arm above 2,000,000 rows `tq-flat` now creates the index
+from the first 200,000 rows and adds the rest in blocks of 200,000 through
+`TQEIndex.add`. The PCA basis is fitted on the same first 200,000 rows either way. On a
+synthetic corpus of 30,000 rows the two paths returned scores within 0.0003 of each
+other, and identical top-10 ids in three of four configurations; the fourth differed on
+near ties. The three 1M-row arms were built one-shot, as registered, and are not
+rebuilt. Build time and build memory on the 10M arm therefore describe the block-wise
+path. The grid, the search path, the bars and the checks are unchanged.
+
 Differences between the draft of this file and the registered text are stated where
 they occur (sections 2, 4 and 6) and were made before registration.

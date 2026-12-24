@@ -25,6 +25,8 @@ from common import K, nlist_for, train_rows
 
 NPROBES = [1, 2, 4, 8, 16, 32, 64, 128, 256]
 FLAT_TRAIN = 200_000
+TQ_BLOCK = 200_000  # TQEIndex.create fits its basis on this many leading rows
+TQ_ONE_SHOT_ROWS = 2_000_000
 
 
 def _ivf_train(corpus, n, nlist, seed):
@@ -133,14 +135,23 @@ class TQFlat(Family):
     def build(self, cfg, corpus, meta, threads, out, seed):
         from turboquant_pro import TQEIndex
 
+        # A corpus above TQ_ONE_SHOT_ROWS is coded in blocks (Amendment 2): the
+        # one-shot build peaks at several times the corpus in memory. The basis is
+        # fitted on the first TQ_BLOCK rows either way, so the two builds agree up
+        # to float rounding in the projection.
+        n = meta["n"]
+        first = n if n <= TQ_ONE_SHOT_ROWS else TQ_BLOCK
         idx = TQEIndex.create(
-            corpus,
+            corpus[:first],
             output_dim=cfg["out_dim"],
             bits=cfg["bits"],
             seed=seed,
             metric=meta["metric"],
             keep_originals=False,
+            train_cap=TQ_BLOCK,
         )
+        for s in range(first, n, TQ_BLOCK):
+            idx.add(corpus[s : s + TQ_BLOCK])
         idx.save(os.path.join(out, "index.tqe"))
 
     def load(self, cfg, meta, out, threads):
