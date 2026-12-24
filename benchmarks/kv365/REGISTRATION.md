@@ -119,3 +119,11 @@ whether the memo changes what attention sees. MC1 now checks that directly. Ever
 runs at full GPU speed, so the same run-to-run variation is part of each arm's
 per-question scores and of their standard errors. The bars, the arms and the other
 checks are unchanged.
+
+**2026-12-24, a note after the graded run, not an amendment.** The last two sentences of
+the amendment above were wrong: not every arm carries the same run-to-run variation. Run
+again after grading, the fp16 arm gave the same prediction on 199 of 200 questions on
+Qwen and 200 of 200 on Llama, while the shipped arm on Qwen gave the same prediction on
+167 of 200. A check of attention on MC1's 3 questions found no overflow and did not
+reproduce the variation. The figures are in RESULTS.md, "Run-to-run variation". The
+amendment's text above is left as it was written; nothing registered changes.

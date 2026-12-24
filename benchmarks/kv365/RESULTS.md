@@ -74,9 +74,12 @@ measure where that time goes.
   reported and not gated, as amended before the run. On Llama they were 0. On Qwen, two
   runs with the memo on differed from each other by up to 4.06 in a logit, and on one
   question the 9 greedy tokens differed between runs. Runs with the memo on differ
-  from each other as much as from the run with it off, so this is the GPU not repeating
-  itself at full speed, which the amendment describes. Its size here is larger than the
-  0.14 seen in the diagnostic runs. Logs:
+  from each other as much as from the run with it off. Its size here is larger than the
+  0.14 seen in the diagnostic runs. The amendment read this as the GPU not repeating
+  itself at full speed, true of every arm. Checks after the run show that reading was
+  wrong (corrected 2026-12-24; see "Run-to-run variation" below): the fp16 arm repeats
+  itself, so the variation belongs to the shipped path, and its cause is not established.
+  Logs:
   [`results/mc1_qwen2.5-7b-instruct.log`](results/mc1_qwen2.5-7b-instruct.log),
   [`results/mc1_llama3.1-8b-instruct.log`](results/mc1_llama3.1-8b-instruct.log).
 - **MC2 passes.** The `recipe` arm on Qwen2.5-7B scored 43.40 against 42.35 in the July
@@ -101,9 +104,38 @@ Qwen reads *not determined*.
 - Generated tokens stayed in fp16 in every arm, because 128 new tokens never fill the
   512-token hot window. Quantizing generated tokens, which the shipped cache does on
   longer generations, was not measured.
-- Run-to-run variation of the GPU is part of each arm's scores. MC2 shows its size on
-  one arm: the same configuration scored 1.04 points apart in July and December.
+- Run-to-run variation is part of the shipped arm's scores, not of every arm's
+  (corrected 2026-12-24; see below). The `recipe` arm was not run again. MC2's 1.04
+  points between its July and December runs may include changes in the software between
+  the two runs as well as run-to-run variation.
 - Nothing was tuned on these outputs.
+
+## Run-to-run variation (checked after the run, 2026-12-24)
+
+None of this is part of the graded result, and none of it changes a bar, a check or an
+arm. It corrects the reading of MC1 above and in the amendment.
+
+- **fp16 repeats itself.** Run again on the same GPU, the fp16 arm gave the same
+  prediction on 199 of 200 questions on Qwen and on 200 of 200 on Llama, with the same
+  F1 (43.82 and 45.49).
+- **The shipped arm does not.** Run again exactly as graded (commit `bad8238`, the same
+  settings and GPU), the shipped arm on Qwen gave the same prediction on 167 of 200
+  questions. Twenty-seven questions changed score, and F1 moved from 42.42 to 42.64
+  (+0.22, SE 0.86). Against the graded fp16 arm the re-run reads -1.18 (SE 1.04, floor
+  -2.08), where the graded run read -1.39 (SE 0.91, floor -1.82). B1 passes on both.
+  One condition differed: the re-run shared the host's CPUs with another job and took
+  13,295 s against the graded 5,562 s. Llama's shipped arm was not run again.
+- **No overflow in attention.** On MC1's 3 questions (prefill and 8 greedy steps), with
+  the memo on twice and off once, no attention logit came near the largest fp16 value
+  (at most 4,891 against 65,504), no input or output was non-finite, and the memo's
+  blocks equalled a fresh decode. In this check all three runs were bit-for-bit equal,
+  including on the question where MC1's runs differed. The check copies every attention
+  call's inputs and output to the host, which may itself serialize the GPU work, so it
+  rules out overflow but did not reproduce the variation.
+
+So the shipped arm's per-question scores carry a run-to-run variation that the fp16 arm's
+do not, and its cause is not established. B1 compares the two arms with a paired
+standard error, which includes that variation.
 
 ## What changes
 
