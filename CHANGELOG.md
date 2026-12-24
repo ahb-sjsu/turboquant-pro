@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### 2026-12-23: a speed and memory benchmark against peer libraries, registered (#378)
+- **`docs/PREREG_speed_memory.md` and `benchmarks/speed378/`.** Queries per second at fixed recall@10 and
+  bytes in RAM per vector, for turboquant-pro against FAISS (including its own TurboQuant), RaBitQ, ScaNN,
+  SVS and usearch, on four arms and one machine. The arms, the grid, the verdict bars and the validity
+  checks are registered before any method has run on an arm. No result yet: nothing in the README changes.
+
 ### 2026-12-23: exports for a target that quantizes on its side (#381, in part)
 - **`export_compressed(..., vector="original", compressed=False)`.** The exporters sent each target the
   lossy reconstruction as float32 plus a base64 copy of the compressed bytes, so the target stored more than

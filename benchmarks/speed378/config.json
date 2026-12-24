@@ -1,0 +1,41 @@
+{
+ "issue": 378,
+ "registration": "docs/PREREG_speed_memory.md",
+ "arms": {
+  "glove-100-angular": {"metric": "cosine", "source": "ann-benchmarks hdf5, train / first 2000 of test", "shared_with_public_comparison": true},
+  "dbpedia-3large-1536-1m": {"metric": "cosine", "source": "Qdrant/dbpedia-entities-openai3-text-embedding-3-large-1536-1M, 990,000 rows + 1,000 queries", "shared_with_public_comparison": true},
+  "wiki1024-10m": {"metric": "cosine", "source": "CohereLabs/wikipedia-2023-11-embed-multilingual-v3 (en), rows 0..9,999,999, 1,000 held-out queries (seed 20260914)", "shared_with_public_comparison": true},
+  "sift-128-euclidean": {"metric": "l2", "source": "ann-benchmarks hdf5, train / first 2000 of test", "shared_with_public_comparison": false}
+ },
+ "k": 10,
+ "recall_targets": [0.90, 0.95, 0.99],
+ "threads": [1, 12],
+ "cpus": {"1": "12", "12": "12-23"},
+ "repeats": 5,
+ "split_seed": 378,
+ "order_seed": 378,
+ "build_seed": 0,
+ "build_threads": 12,
+ "min_timed_seconds": 1.0,
+ "latency_queries": 200,
+ "slow_point": {"probe_queries": 20, "below_qps": 5.0, "timed_queries": 100},
+ "memory_window": [0.80, 1.05],
+ "verdict": {"faster": 1.25, "slower": 0.80},
+ "summary": {"majority": 0.6666666667, "max_slower_for_comparable": 0.1666666667},
+ "checks": {
+  "MC1_ratio": [0.90, 1.10],
+  "MC1_cell": {"family": "tq-flat", "build": "b4-full"},
+  "MC2_tolerance": 0.02,
+  "MC2_cell": {"family": "tq-flat", "build": "b4-full", "search": "r0"},
+  "MC2_reference_single_recall10": {
+   "glove-100-angular": 0.8599,
+   "dbpedia-3large-1536-1m": 0.9710,
+   "wiki1024-10m": 0.9622
+  },
+  "MC3_min_recall": 0.999,
+  "MC4_slack_threads": 0.5,
+  "MC5_max_package_celsius": 90
+ },
+ "families_turboquant": ["tq-flat", "tq-ivf"],
+ "smoke_arm": "smoke-64"
+}
